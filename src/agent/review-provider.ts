@@ -143,23 +143,17 @@ export function formatReviewMessage(req: ReviewRequest): string {
   lines.push('');
 
   // Data safety metadata
-  if (req.redactionApplied) {
+  if (req.redactionApplied || req.diffTruncated) {
     lines.push('### Data Safety');
-    lines.push('- Redaction applied to exclude credentials and sensitive files');
+    if (req.redactionApplied) {
+      lines.push('- Redaction applied to exclude credentials and sensitive files');
+    }
     if (req.diffTruncated) {
       lines.push(`- ⚠️ **Diff truncated** (exceeded ${req.diffMaxBytes / 1024} KB limit)`);
       if (req.truncationMetadata) {
         lines.push(`  - Files omitted: ${req.truncationMetadata.filesOmitted}`);
         lines.push(`  - Bytes omitted: ${req.truncationMetadata.bytesOmitted}`);
       }
-    }
-    lines.push('');
-  } else if (req.diffTruncated) {
-    lines.push('### Data Safety');
-    lines.push(`- ⚠️ **Diff truncated** (exceeded ${req.diffMaxBytes / 1024} KB limit)`);
-    if (req.truncationMetadata) {
-      lines.push(`  - Files omitted: ${req.truncationMetadata.filesOmitted}`);
-      lines.push(`  - Bytes omitted: ${req.truncationMetadata.bytesOmitted}`);
     }
     lines.push('');
   }

@@ -21,6 +21,30 @@ const gitEnv = (): NodeJS.ProcessEnv => {
   return env;
 };
 
+export interface ReviewBaselineInput {
+  type?: BaselineType;
+  baselineType?: BaselineType;
+  ref?: string;
+  timestamp?: string;
+}
+
+export interface ReviewExecutionSnapshot {
+  status: string;
+  stepsCompleted: number;
+  toolsUsed: string[];
+  messageCount: number;
+  updatedAt: string;
+}
+
+export type ReviewBaselineArg = ReviewBaselineInput | ReviewExecutionSnapshot;
+
+const parseFileChangeStatus = (rawStatus: string): FileChangeStatus => {
+  const code = rawStatus.toUpperCase();
+  if (code.startsWith('A') || code.startsWith('C')) return FileChangeStatus.NEW;
+  if (code.startsWith('D')) return FileChangeStatus.DELETED;
+  return FileChangeStatus.MODIFIED;
+};
+
 /**
  * Configuration for external review feature.
  */
@@ -103,7 +127,7 @@ export class ReviewOrchestrator {
     return absolutePath;
   }
 
-  private normalizeBaseline(baseline?: { type?: BaselineType; baselineType?: BaselineType; ref?: string; timestamp?: string }): { type: BaselineType; ref?: string; timestamp: string } {
+  private normalizeBaseline(baseline?: ReviewBaselineInput): { type: BaselineType; ref?: string; timestamp: string } {
     if (!baseline) {
       return { type: BaselineType.CREATION_STATE, timestamp: new Date().toISOString() };
     }
@@ -181,13 +205,7 @@ export class ReviewOrchestrator {
         }
 
         const existing = seen.get(normalizedPath);
-        const statusCode = rawStatus.toUpperCase();
-
-        let fileStatus: FileChangeStatus = FileChangeStatus.MODIFIED;
-        if (statusCode.startsWith('A') || statusCode.startsWith('C')) fileStatus = FileChangeStatus.NEW;
-        if (statusCode.startsWith('D')) fileStatus = FileChangeStatus.DELETED;
-        if (statusCode.startsWith('R')) fileStatus = FileChangeStatus.MODIFIED;
-
+        const fileStatus = parseFileChangeStatus(rawStatus);
         const isBinary = this.isBinaryFile(containedPath);
         const sizeBytes = fs.existsSync(containedPath) ? fs.statSync(containedPath).size : undefined;
 
@@ -309,6 +327,26 @@ export class ReviewOrchestrator {
     return redactSecrets(content) as string;
   }
 
+  private buildSyntheticNewFileDiff(containedPath: string, relativePath: string): string {
+    if (!fs.existsSync(containedPath)) return '';
+    const redactedContent = this.redactSecrets(fs.readFileSync(containedPath, 'utf8'));
+    const lines = redactedContent.split('\n');
+    return `--- /dev/null\n+++ b/${relativePath}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((line) => `+${line}`).join('\n')}`;
+  }
+
+  private runGitFileDiff(gitRoot: string, baselineRef: string, relativePath: string): string | null {
+    try {
+      return execFileSync('git', ['diff', this.validateGitRef(baselineRef), '--', relativePath], {
+        cwd: gitRoot,
+        encoding: 'utf8',
+        maxBuffer: 10 * 1024 * 1024,
+        env: gitEnv(),
+      });
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Build a unified diff for changed files, applying redaction.
    * Returns null for redacted or binary files.
@@ -333,50 +371,11 @@ export class ReviewOrchestrator {
         return null;
       }
 
-      let diffContent = '';
-
-      if (baseline.type === BaselineType.GIT_HEAD && baseline.ref) {
-        if (status === FileChangeStatus.DELETED) {
-          try {
-            diffContent = execFileSync('git', ['diff', this.validateGitRef(baseline.ref), '--', relativePath], {
-              cwd: gitRoot,
-              encoding: 'utf8',
-              maxBuffer: 10 * 1024 * 1024,
-              env: gitEnv(),
-            });
-          } catch {
-            return null;
-          }
-        } else if (status === FileChangeStatus.NEW) {
-          if (fs.existsSync(containedPath)) {
-            let content = fs.readFileSync(containedPath, 'utf8');
-            const redactedContent = this.redactSecrets(content);
-            const lines = redactedContent.split('\n');
-            diffContent = `--- /dev/null\n+++ b/${relativePath}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((line) => `+${line}`).join('\n')}`;
-          }
-        } else {
-          try {
-            diffContent = execFileSync('git', ['diff', this.validateGitRef(baseline.ref), '--', relativePath], {
-              cwd: gitRoot,
-              encoding: 'utf8',
-              maxBuffer: 10 * 1024 * 1024,
-              env: gitEnv(),
-            });
-          } catch {
-            return null;
-          }
-        }
-      } else {
-        if (status === FileChangeStatus.NEW) {
-          if (fs.existsSync(containedPath)) {
-            let content = fs.readFileSync(containedPath, 'utf8');
-            const redactedContent = this.redactSecrets(content);
-            const lines = redactedContent.split('\n');
-            diffContent = `--- /dev/null\n+++ b/${relativePath}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((line) => `+${line}`).join('\n')}`;
-          }
-        } else {
-          return null;
-        }
+      let diffContent: string | null = null;
+      if (status === FileChangeStatus.NEW) {
+        diffContent = this.buildSyntheticNewFileDiff(containedPath, relativePath);
+      } else if (baseline.type === BaselineType.GIT_HEAD && baseline.ref) {
+        diffContent = this.runGitFileDiff(gitRoot, baseline.ref, relativePath);
       }
 
       if (!diffContent) return null;
@@ -431,7 +430,7 @@ export class ReviewOrchestrator {
   buildReviewRequest(
     runId: string,
     task: string,
-    baseline?: { type?: BaselineType; baselineType?: BaselineType; ref?: string; timestamp?: string } | { status: string; stepsCompleted: number; toolsUsed: string[]; messageCount: number; updatedAt: string },
+    baseline?: ReviewBaselineArg,
     executionMetadata?: {
       status: ExecutionStatus;
       stepsCompleted: number;
@@ -440,7 +439,11 @@ export class ReviewOrchestrator {
       updatedAt: string;
     },
   ): ReviewRequest {
-    const normalizedBaseline = this.normalizeBaseline(baseline as any);
+    const baselineInput: ReviewBaselineInput | undefined =
+      baseline && ('type' in baseline || 'baselineType' in baseline)
+        ? baseline
+        : undefined;
+    const normalizedBaseline = this.normalizeBaseline(baselineInput);
     const redactionPatterns = this.loadRedactionPatterns();
     const { changes, inconclusive } = this.computeDiffFromBaseline(normalizedBaseline);
 

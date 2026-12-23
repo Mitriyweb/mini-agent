@@ -24,6 +24,37 @@ export interface OpenSpecChangeContext {
   otherFiles: Record<string, string>;
 }
 
+const TASK_CHECKBOX_RE = /^(\s*[-*]\s*\[)([^\]]*?)(\]\s*)(.+)$/;
+const SECTION_HEADING_RE = /^#{2,6}\s+(.+)$/;
+const DEPENDS_TAG_RE = /[\[\(](?:depends(?:\s+on)?|deps)[:\s]+([^\]\)]+)[\]\)]/i;
+const SPECS_TAG_RE = /[\[\(]specs?[:\s]+([^\]\)]+)[\]\)]/i;
+
+const extractTaskIdAndDescription = (
+  fullDescription: string,
+  nextAutoId: () => string,
+): { taskId: string; description: string } => {
+  const numHierarchicalMatch = fullDescription.match(/^(\d+(?:\.\d+)*)(?:\s+|[:.]\s+)(.+)$/);
+  if (numHierarchicalMatch) {
+    return { taskId: numHierarchicalMatch[1], description: numHierarchicalMatch[2].trim() };
+  }
+
+  const idMatch = fullDescription.match(/^([a-zA-Z0-9_.-]*\d[a-zA-Z0-9_.-]*)[:.]\s+(.+)$/);
+  if (idMatch) {
+    return { taskId: idMatch[1], description: idMatch[2].trim() };
+  }
+
+  return { taskId: nextAutoId(), description: fullDescription };
+};
+
+const extractTagList = (description: string, pattern: RegExp): string[] => {
+  const match = description.match(pattern);
+  if (!match) return [];
+  return match[1]
+    .split(/[,;\s]+/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+};
+
 /**
  * Parses markdown tasks from tasks.md content.
  * Follows OpenSpec checkbox format:
@@ -41,84 +72,38 @@ export const parseTasksMarkdown = (content: string): OpenSpecTask[] => {
   const seenIds = new Set<string>();
   let currentSection: string | undefined;
   let autoIdCounter = 1;
+  const nextAutoId = () => `task-${autoIdCounter++}`;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const trimmed = line.trim();
-
-    // Track section headings (## Heading)
-    const headingMatch = trimmed.match(/^#{2,6}\s+(.+)$/);
+    const headingMatch = line.trim().match(SECTION_HEADING_RE);
     if (headingMatch) {
       currentSection = headingMatch[1].trim();
       continue;
     }
 
-    // Match checkbox list item: - [ ] or - [x] or * [ ] or - [~]
-    // A box holding only x or X (with any spaces) counts as done
-    const taskMatch = line.match(/^(\s*[-*]\s*\[)([^\]]*?)(\]\s*)(.+)$/);
-    if (taskMatch) {
-      const checkInside = taskMatch[2].trim();
-      const completed = checkInside.toLowerCase() === 'x';
-      const fullDescription = taskMatch[4].trim();
+    // A box holding only x or X (with any spaces) counts as done.
+    const taskMatch = line.match(TASK_CHECKBOX_RE);
+    if (!taskMatch) continue;
 
-      // Check if task starts with an explicit identifier, e.g. "1.1 Task desc" or "TASK-1: desc"
-      let taskId = '';
-      let desc = fullDescription;
+    const completed = taskMatch[2].trim().toLowerCase() === 'x';
+    const { taskId, description } = extractTaskIdAndDescription(taskMatch[4].trim(), nextAutoId);
 
-      const numHierarchicalMatch = fullDescription.match(/^(\d+(?:\.\d+)*)(?:\s+|[:.]\s+)(.+)$/);
-      if (numHierarchicalMatch) {
-        taskId = numHierarchicalMatch[1];
-        desc = numHierarchicalMatch[2].trim();
-      } else {
-        const idMatch = fullDescription.match(/^([a-zA-Z0-9_.-]*\d[a-zA-Z0-9_.-]*)[:.]\s+(.+)$/);
-        if (idMatch) {
-          taskId = idMatch[1];
-          desc = idMatch[2].trim();
-        } else {
-          taskId = `task-${autoIdCounter++}`;
-        }
-      }
-
-      // Check for explicit dependencies: [depends on: ...] or (depends: ...) or [deps: ...]
-      const dependencies: string[] = [];
-      const depMatch = desc.match(/[\[\(](?:depends(?:\s+on)?|deps)[:\s]+([^\]\)]+)[\]\)]/i);
-      if (depMatch) {
-        const rawDeps = depMatch[1];
-        const parsedDeps = rawDeps
-          .split(/[,;\s]+/)
-          .map((d) => d.trim())
-          .filter(Boolean);
-        dependencies.push(...parsedDeps);
-      }
-
-      // Check for explicit spec references: [spec: ...] or [specs: ...]
-      const specs: string[] = [];
-      const specMatch = desc.match(/[\[\(]specs?[:\s]+([^\]\)]+)[\]\)]/i);
-      if (specMatch) {
-        const rawSpecs = specMatch[1];
-        const parsedSpecs = rawSpecs
-          .split(/[,;\s]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-        specs.push(...parsedSpecs);
-      }
-
-      if (seenIds.has(taskId)) {
-        throw new Error(`Duplicate task ID '${taskId}' found at line ${i + 1}. Task IDs must be unique.`);
-      }
-      seenIds.add(taskId);
-
-      tasks.push({
-        id: taskId,
-        rawText: line,
-        description: desc,
-        completed,
-        section: currentSection,
-        dependencies,
-        specs,
-        lineNumber: i + 1,
-      });
+    if (seenIds.has(taskId)) {
+      throw new Error(`Duplicate task ID '${taskId}' found at line ${i + 1}. Task IDs must be unique.`);
     }
+    seenIds.add(taskId);
+
+    tasks.push({
+      id: taskId,
+      rawText: line,
+      description,
+      completed,
+      section: currentSection,
+      dependencies: extractTagList(description, DEPENDS_TAG_RE),
+      specs: extractTagList(description, SPECS_TAG_RE),
+      lineNumber: i + 1,
+    });
   }
 
   return tasks;
@@ -134,49 +119,25 @@ export const updateTaskInMarkdown = (
   completed: boolean,
 ): { updatedContent: string; found: boolean } => {
   const lines = content.split('\n');
-  let currentSection: string | undefined;
   let autoIdCounter = 1;
-  let targetIndex = -1;
+  const nextAutoId = () => `task-${autoIdCounter++}`;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const trimmed = line.trim();
+    if (SECTION_HEADING_RE.test(line.trim())) continue;
 
-    const headingMatch = trimmed.match(/^#{2,6}\s+(.+)$/);
-    if (headingMatch) {
-      currentSection = headingMatch[1].trim();
-      continue;
-    }
+    const taskMatch = line.match(TASK_CHECKBOX_RE);
+    if (!taskMatch) continue;
 
-    const taskMatch = line.match(/^(\s*[-*]\s*\[)([^\]]*?)(\]\s*)(.+)$/);
-    if (taskMatch) {
-      const fullDescription = taskMatch[4].trim();
-      let currentId = '';
-      const numHierarchicalMatch = fullDescription.match(/^(\d+(?:\.\d+)*)(?:\s+|[:.]\s+)(.+)$/);
-      if (numHierarchicalMatch) {
-        currentId = numHierarchicalMatch[1];
-      } else {
-        const idMatch = fullDescription.match(/^([a-zA-Z0-9_.-]*\d[a-zA-Z0-9_.-]*)[:.]\s+(.+)$/);
-        if (idMatch) {
-          currentId = idMatch[1];
-        } else {
-          currentId = `task-${autoIdCounter++}`;
-        }
-      }
-
-      if (currentId === taskId) {
-        targetIndex = i;
-        const mark = completed ? 'x' : ' ';
-        lines[i] = `${taskMatch[1]}${mark}${taskMatch[3]}${taskMatch[4]}`;
-        break;
-      }
+    const { taskId: currentId } = extractTaskIdAndDescription(taskMatch[4].trim(), nextAutoId);
+    if (currentId === taskId) {
+      const mark = completed ? 'x' : ' ';
+      lines[i] = `${taskMatch[1]}${mark}${taskMatch[3]}${taskMatch[4]}`;
+      return { updatedContent: lines.join('\n'), found: true };
     }
   }
 
-  return {
-    updatedContent: lines.join('\n'),
-    found: targetIndex !== -1,
-  };
+  return { updatedContent: lines.join('\n'), found: false };
 };
 
 /**

@@ -58,6 +58,12 @@ export interface SlashCommandResolveResult {
   prompt: string;
 }
 
+export type ResolvedSlashCommand = SlashCommandResolveResult | WorkflowNoMatch | null;
+export type ResolvedWorkflowCommand = WorkflowResolveResult | WorkflowNoMatch | null;
+
+const formatCommandPrompt = (content: string, extraArgs: string): string =>
+  extraArgs ? `${content}\n\n---\nUser context/input: ${extraArgs}` : content;
+
 export const parseFrontmatter = (content: string): FrontmatterResult => {
   if (typeof content !== 'string') return { metadata: {}, body: '' };
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
@@ -237,7 +243,7 @@ export const resolveSlashCommand = (
   input: string,
   workflows: Workflow[] = [],
   skills: Skill[] = [],
-): SlashCommandResolveResult | WorkflowNoMatch | null => {
+): ResolvedSlashCommand => {
   if (typeof input !== 'string') return null;
   const trimmed = input.trim();
   if (!trimmed.startsWith('/')) return null;
@@ -250,14 +256,24 @@ export const resolveSlashCommand = (
 
   const workflow = workflows.find((wf) => wf.name.toLowerCase() === commandName.toLowerCase());
   if (workflow) {
-    const prompt = extraArgs ? `${workflow.content}\n\n---\nUser context/input: ${extraArgs}` : workflow.content;
-    return { matched: true, kind: 'workflow', workflow, extraArgs, prompt };
+    return {
+      matched: true,
+      kind: 'workflow',
+      workflow,
+      extraArgs,
+      prompt: formatCommandPrompt(workflow.content, extraArgs),
+    };
   }
 
   const skill = skills.find((s) => s.name.toLowerCase() === commandName.toLowerCase());
   if (skill) {
-    const prompt = extraArgs ? `${skill.content}\n\n---\nUser context/input: ${extraArgs}` : skill.content;
-    return { matched: true, kind: 'skill', skill, extraArgs, prompt };
+    return {
+      matched: true,
+      kind: 'skill',
+      skill,
+      extraArgs,
+      prompt: formatCommandPrompt(skill.content, extraArgs),
+    };
   }
 
   return { matched: false, commandName, extraArgs };
@@ -266,7 +282,7 @@ export const resolveSlashCommand = (
 export const resolveWorkflowCommand = (
   input: string,
   workflows: Workflow[] = [],
-): WorkflowResolveResult | WorkflowNoMatch | null => {
+): ResolvedWorkflowCommand => {
   const resolved = resolveSlashCommand(input, workflows);
 
   if (!resolved || !resolved.matched) {

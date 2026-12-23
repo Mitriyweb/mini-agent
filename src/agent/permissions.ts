@@ -10,6 +10,8 @@ import {
   PermissionEffect,
   PermissionMatchKind,
   PermissionMode,
+  type AskDecisionCallback,
+  type PatternCandidate,
   type Permissions,
   type PermissionsOptions,
 } from '../types/permissions.ts';
@@ -101,6 +103,140 @@ export const toolLeavesTrustRoot = (tool: Tool, args: any, workspace: Workspace)
   return true;
 };
 
+const leavesExplicitScopedTrustRoot = (tool: Tool, args: any, workspace?: Workspace): boolean => {
+  if (!workspace?.gitRoot) return false;
+  const trust = typeof tool.trust === 'function' ? tool.trust(args) : tool.trust ?? TrustKind.ALWAYS;
+  if (trust === TrustKind.PATH) return filePathLeavesTrustRoot(args, workspace);
+  if (trust === TrustKind.COMMAND) return bashLeavesTrustRoot(args, workspace);
+  return false;
+};
+
+const evaluateBypassApproval = (
+  manager: PermissionManager,
+  targetStr: string,
+  tool: Tool,
+  args: any,
+  workspace?: Workspace,
+): boolean => {
+  // Bypass mode auto-approves prompts, while deny rules still block and
+  // path/command-scoped tools escaping the trust root fail closed.
+  const evalResult = manager.evaluate(targetStr);
+  if (evalResult === PermissionEffect.DENY) return false;
+  if (evalResult === PermissionEffect.ALLOW) return true;
+  return !leavesExplicitScopedTrustRoot(tool, args, workspace);
+};
+
+const resolveAskDecision = async (
+  askDecision: AskDecisionCallback,
+  description: string,
+  targetStr: string,
+  candidates: PatternCandidate[],
+  manager: PermissionManager,
+  setPermissionMode: (mode: PermissionMode) => void,
+): Promise<boolean> => {
+  const res = await askDecision({ description, command: targetStr, candidates });
+  if (typeof res === 'boolean') return res;
+  if (!res || typeof res !== 'object') return false;
+
+  switch (res.kind) {
+    case PermissionDecisionKind.ALLOW_ONCE:
+      return true;
+    case PermissionDecisionKind.DENY:
+      return false;
+    case PermissionDecisionKind.BYPASS:
+      setPermissionMode(PermissionMode.BYPASS);
+      return true;
+    case PermissionDecisionKind.ALLOW_SESSION:
+      manager.addSessionRule({
+        effect: PermissionEffect.ALLOW,
+        pattern: res.pattern || targetStr,
+        match: res.match || PermissionMatchKind.EXACT,
+      });
+      return true;
+    case PermissionDecisionKind.ALLOW_PERSISTENT:
+      manager.addPersistentRule({
+        effect: PermissionEffect.ALLOW,
+        pattern: res.pattern || targetStr,
+        match: res.match || PermissionMatchKind.EXACT,
+      });
+      return true;
+    default:
+      return false;
+  }
+};
+
+const selectPatternCandidate = async (
+  activeRl: ReadlineInterface,
+  targetStr: string,
+  candidates: PatternCandidate[],
+): Promise<{ pattern: string; match: PermissionMatchKind }> => {
+  if (candidates.length === 0) {
+    return { pattern: targetStr, match: PermissionMatchKind.EXACT };
+  }
+  if (candidates.length === 1) {
+    return { pattern: candidates[0].pattern, match: candidates[0].match };
+  }
+
+  console.log(`\nSelect pattern to allow:`);
+  candidates.forEach((cand, idx) => {
+    console.log(`  ${idx + 1}. ${cand.label}`);
+  });
+  const patAnswer = await activeRl.question(color.warn(`Select pattern [1-${candidates.length}] (default 1): `));
+  const patIdx = parseInt(patAnswer.trim(), 10) - 1;
+  const chosen = patIdx >= 0 && patIdx < candidates.length ? candidates[patIdx] : candidates[0];
+  return { pattern: chosen.pattern, match: chosen.match };
+};
+
+const promptInteractiveApproval = async (
+  getRl: () => ReadlineInterface,
+  targetStr: string,
+  candidates: PatternCandidate[],
+  manager: PermissionManager,
+  setPermissionMode: (mode: PermissionMode) => void,
+): Promise<boolean> => {
+  try {
+    const activeRl = getRl();
+    console.log(color.warn(`\nCommand requires approval:`));
+    console.log(`  ${targetStr}\n`);
+    console.log(`1. Allow once`);
+    console.log(`2. Allow for this session`);
+    console.log(`3. Allow for this project`);
+    console.log(`4. Allow globally`);
+    console.log(`5. Reject`);
+    console.log(`6. Bypass mode — auto-approve all for this session\n`);
+
+    const answer = await activeRl.question(color.warn('Select an option [1-6] (default 5): '));
+    const choice = answer.trim().toLowerCase();
+
+    if (choice === '1' || choice === 'y' || choice === 'yes') {
+      return true;
+    }
+
+    if (choice === '6' || choice === 'bypass' || choice === 'b') {
+      setPermissionMode(PermissionMode.BYPASS);
+      return true;
+    }
+
+    if (choice !== '2' && choice !== '3' && choice !== '4') {
+      return false;
+    }
+
+    const { pattern, match } = await selectPatternCandidate(activeRl, targetStr, candidates);
+    const rule = { effect: PermissionEffect.ALLOW, pattern, match };
+
+    if (choice === '4') {
+      manager.addGlobalRule(rule);
+    } else if (choice === '3') {
+      manager.addPersistentRule(rule);
+    } else {
+      manager.addSessionRule(rule);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export const createPermissions = (
   options: PermissionsOptions = {},
   workspace?: Workspace,
@@ -124,7 +260,9 @@ export const createPermissions = (
     (workspace?.root
       ? path.join(workspace.root, '.mini-agent', 'permissions.json')
       : path.join(os.homedir(), '.mini-agent', 'permissions.json'));
-  const globalConfigPath = options.globalConfigPath ?? (workspace ? path.join(os.homedir(), '.mini-agent', 'permissions.json') : undefined);
+  const globalConfigPath =
+    options.globalConfigPath ??
+    (workspace ? path.join(os.homedir(), '.mini-agent', 'permissions.json') : undefined);
 
   const manager: PermissionManager = options.manager ?? new PermissionManager({ configPath, globalConfigPath });
 
@@ -150,19 +288,8 @@ export const createPermissions = (
       const description = tool.describe ? tool.describe(args) : tool.definition.function.name;
       const targetStr = commandTarget || description;
 
-      // Bypass mode: auto-approve every prompt, but deny rules are evaluated
-      // first (deny always wins) and path/command-scoped tools that would
-      // escape the trust root fail closed instead of being auto-approved.
       if (permissionMode === PermissionMode.BYPASS) {
-        const bypassEval = manager.evaluate(targetStr);
-        if (bypassEval === PermissionEffect.DENY) return false;
-        if (bypassEval === PermissionEffect.ALLOW) return true;
-        if (workspace?.gitRoot) {
-          const trust = typeof tool.trust === 'function' ? tool.trust(args) : tool.trust ?? TrustKind.ALWAYS;
-          if (trust === TrustKind.PATH && filePathLeavesTrustRoot(args, workspace)) return false;
-          if (trust === TrustKind.COMMAND && bashLeavesTrustRoot(args, workspace)) return false;
-        }
-        return true;
+        return evaluateBypassApproval(manager, targetStr, tool, args, workspace);
       }
 
       if (autoApprove) return true;
@@ -170,109 +297,21 @@ export const createPermissions = (
         return true;
       }
 
-      // 1. Evaluate stored permissions rules
       const evalResult = manager.evaluate(targetStr);
       if (evalResult === PermissionEffect.ALLOW) return true;
       if (evalResult === PermissionEffect.DENY) return false;
 
       const candidates = manager.generatePatternCandidates(targetStr);
 
-      // 2. Custom decision callback
       if (typeof askDecision === 'function') {
-        const res = await askDecision({ description, command: targetStr, candidates });
-        if (typeof res === 'boolean') {
-          return res;
-        }
-        if (res && typeof res === 'object') {
-          if (res.kind === PermissionDecisionKind.ALLOW_ONCE) return true;
-          if (res.kind === PermissionDecisionKind.DENY) return false;
-          if (res.kind === PermissionDecisionKind.BYPASS) {
-            setPermissionMode(PermissionMode.BYPASS);
-            return true;
-          }
-
-          const pattern = res.pattern || targetStr;
-          const match = res.match || PermissionMatchKind.EXACT;
-          const rule = { effect: PermissionEffect.ALLOW, pattern, match };
-
-          if (res.kind === PermissionDecisionKind.ALLOW_SESSION) {
-            manager.addSessionRule(rule);
-            return true;
-          }
-          if (res.kind === PermissionDecisionKind.ALLOW_PERSISTENT) {
-            manager.addPersistentRule(rule);
-            return true;
-          }
-        }
-        return false;
+        return resolveAskDecision(askDecision, description, targetStr, candidates, manager, setPermissionMode);
       }
 
-      // 3. Custom simple ask callback (legacy / basic test callback)
       if (typeof ask === 'function') {
         return Boolean(await ask(description));
       }
 
-      // 4. Interactive prompt UX
-      try {
-        const activeRl = getRl();
-        console.log(color.warn(`\nCommand requires approval:`));
-        console.log(`  ${targetStr}\n`);
-        console.log(`1. Allow once`);
-        console.log(`2. Allow for this session`);
-        console.log(`3. Allow for this project`);
-        console.log(`4. Allow globally`);
-        console.log(`5. Reject`);
-        console.log(`6. Bypass mode — auto-approve all for this session\n`);
-
-        const answer = await activeRl.question(color.warn('Select an option [1-6] (default 5): '));
-        const choice = answer.trim().toLowerCase();
-
-        if (choice === '1' || choice === 'y' || choice === 'yes') {
-          return true;
-        }
-
-        if (choice === '6' || choice === 'bypass' || choice === 'b') {
-          setPermissionMode(PermissionMode.BYPASS);
-          return true;
-        }
-
-        if (choice === '2' || choice === '3' || choice === '4') {
-          const isGlobal = choice === '4';
-
-          let selectedPattern = targetStr;
-          let selectedMatch: PermissionMatchKind = PermissionMatchKind.EXACT;
-
-          if (candidates.length > 1) {
-            console.log(`\nSelect pattern to allow:`);
-            candidates.forEach((cand, idx) => {
-              console.log(`  ${idx + 1}. ${cand.label}`);
-            });
-            const patAnswer = await activeRl.question(color.warn(`Select pattern [1-${candidates.length}] (default 1): `));
-            const patIdx = parseInt(patAnswer.trim(), 10) - 1;
-            const chosen = (patIdx >= 0 && patIdx < candidates.length) ? candidates[patIdx] : candidates[0];
-            selectedPattern = chosen.pattern;
-            selectedMatch = chosen.match;
-          } else if (candidates.length === 1) {
-            selectedPattern = candidates[0].pattern;
-            selectedMatch = candidates[0].match;
-          }
-
-          const rule = { effect: PermissionEffect.ALLOW, pattern: selectedPattern, match: selectedMatch };
-          if (isGlobal) {
-            manager.addGlobalRule(rule);
-          } else if (choice === '3') {
-            manager.addPersistentRule(rule);
-          } else {
-            manager.addSessionRule(rule);
-          }
-
-          return true;
-        }
-      } catch {
-        return false;
-      }
-
-      return false;
+      return promptInteractiveApproval(getRl, targetStr, candidates, manager, setPermissionMode);
     },
     close: () => {
       if (ownsRl && rl) {

@@ -1,6 +1,8 @@
 import {
   PermissionMatchKind,
   PermissionScope,
+  type PatternCandidate,
+  type PermissionEvaluationResult,
   type PermissionRule,
 } from '../types/permissions.ts';
 import { evaluateRules, normalizeCommand, tokenizeCommand } from './permission-matcher.ts';
@@ -66,16 +68,16 @@ export class PermissionManager {
     }
   }
 
-  evaluate(command: string): 'allow' | 'deny' | 'undecided' {
+  evaluate(command: string): PermissionEvaluationResult {
     return evaluateRules(this.getAllRules(), command);
   }
 
-  generatePatternCandidates(command: string): { label: string; pattern: string; match: PermissionMatchKind }[] {
+  generatePatternCandidates(command: string): PatternCandidate[] {
     const norm = normalizeCommand(command);
     if (!norm) return [];
 
     const tokens = tokenizeCommand(norm);
-    const candidates: { label: string; pattern: string; match: PermissionMatchKind }[] = [];
+    const candidates: PatternCandidate[] = [];
 
     // Option 1: Exact command
     candidates.push({

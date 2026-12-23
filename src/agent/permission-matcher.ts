@@ -2,6 +2,7 @@ import path from 'node:path';
 import {
   PermissionEffect,
   PermissionMatchKind,
+  type PermissionEvaluationResult,
   type PermissionRule,
 } from '../types/permissions.ts';
 
@@ -116,19 +117,12 @@ export const hasUnsafeShellSyntax = (command: string): boolean => {
       inSingle = !inSingle;
     } else if (char === '"' && !inSingle) {
       inDouble = !inDouble;
-    } else if (char === '\n' || char === '\r') {
+    } else if (char === '\n' || char === '\r' || char === '`') {
       return true;
-    } else if (char === '`') {
+    } else if (!inSingle && char === '$' && nextChar === '(') {
       return true;
-    } else if (!inSingle) {
-      if (char === '$' && nextChar === '(') {
-        return true;
-      }
-      if (!inDouble) {
-        if (char === '>' || char === '<' || char === '(' || char === ')') {
-          return true;
-        }
-      }
+    } else if (!inSingle && !inDouble && (char === '>' || char === '<' || char === '(' || char === ')')) {
+      return true;
     }
   }
 
@@ -212,6 +206,11 @@ export const globToRegExp = (pattern: string): RegExp => {
   return new RegExp(regexStr);
 };
 
+const isSameExecutable = (patternExe: string, actualExe: string): boolean =>
+  patternExe === actualExe ||
+  patternExe === path.basename(actualExe) ||
+  path.basename(patternExe) === actualExe;
+
 /**
  * Checks if a single subcommand matches an exact pattern.
  */
@@ -223,20 +222,10 @@ export const matchesExact = (pattern: string, subcommand: string): boolean => {
   // Also check if executable paths match by basename
   const patTokens = tokenizeCommand(normPattern);
   const subTokens = tokenizeCommand(normSubcommand);
+  if (patTokens.length === 0 || patTokens.length !== subTokens.length) return false;
+  if (!isSameExecutable(patTokens[0], subTokens[0])) return false;
 
-  if (patTokens.length === subTokens.length && patTokens.length > 0) {
-    const patExe = patTokens[0];
-    const subExe = subTokens[0];
-    const exeMatches = patExe === subExe || patExe === path.basename(subExe) || path.basename(patExe) === subExe;
-
-    if (exeMatches) {
-      const restPat = patTokens.slice(1).join(' ');
-      const restSub = subTokens.slice(1).join(' ');
-      return restPat === restSub;
-    }
-  }
-
-  return false;
+  return patTokens.slice(1).join(' ') === subTokens.slice(1).join(' ');
 };
 
 /**
@@ -260,7 +249,7 @@ export const matchTokenSequence = (patTokens: string[], subTokens: string[]): bo
         continue;
       }
 
-      const exeOk = p === 0 && (pToken === sToken || pToken === path.basename(sToken) || path.basename(pToken) === sToken);
+      const exeOk = p === 0 && isSameExecutable(pToken, sToken);
       const tokenMatch = exeOk || pToken === sToken || globToRegExp(pToken).test(sToken);
 
       if (tokenMatch) {
@@ -309,6 +298,19 @@ export const matchesGlob = (pattern: string, subcommand: string): boolean => {
   return matchTokenSequence(patTokens, subTokens);
 };
 
+const matchesRule = (rule: PermissionRule, candidate: string): boolean =>
+  rule.match === PermissionMatchKind.EXACT
+    ? matchesExact(rule.pattern, candidate)
+    : matchesGlob(rule.pattern, candidate);
+
+const isSubcommandAllowed = (
+  subcommand: string,
+  allowExactRules: PermissionRule[],
+  allowGlobRules: PermissionRule[],
+): boolean =>
+  allowExactRules.some((rule) => matchesExact(rule.pattern, subcommand)) ||
+  allowGlobRules.some((rule) => matchesGlob(rule.pattern, subcommand));
+
 /**
  * Evaluates a command against a list of rules adhering to priority:
  * deny > allow exact > allow mask
@@ -316,7 +318,7 @@ export const matchesGlob = (pattern: string, subcommand: string): boolean => {
 export const evaluateRules = (
   rules: PermissionRule[],
   command: string,
-): 'allow' | 'deny' | 'undecided' => {
+): PermissionEvaluationResult => {
   const normCommand = normalizeCommand(command);
   if (!normCommand) return 'undecided';
 
@@ -331,48 +333,21 @@ export const evaluateRules = (
     (r) => r.effect === PermissionEffect.ALLOW && r.match === PermissionMatchKind.GLOB,
   );
 
-  // 1. Check deny rules
+  // 1. Deny rules take strict precedence across both full command and individual subcommands.
   for (const rule of denyRules) {
-    const isMatch = (sub: string) =>
-      rule.match === PermissionMatchKind.EXACT
-        ? matchesExact(rule.pattern, sub)
-        : matchesGlob(rule.pattern, sub);
-
-    if (isMatch(normCommand)) return PermissionEffect.DENY;
-    for (const sub of subcommands) {
-      if (isMatch(sub)) return PermissionEffect.DENY;
+    if (matchesRule(rule, normCommand) || subcommands.some((sub) => matchesRule(rule, sub))) {
+      return PermissionEffect.DENY;
     }
   }
 
-  // 2. Check full command exact match
-  for (const rule of allowExactRules) {
-    if (matchesExact(rule.pattern, normCommand)) return PermissionEffect.ALLOW;
+  // 2. Full-command exact allow permits explicitly authorized compound commands.
+  if (allowExactRules.some((rule) => matchesExact(rule.pattern, normCommand))) {
+    return PermissionEffect.ALLOW;
   }
 
-  // 3. For subcommands, check each against allow rules
-  for (const sub of subcommands) {
-    let allowedForSub = false;
-
-    for (const rule of allowExactRules) {
-      if (matchesExact(rule.pattern, sub)) {
-        allowedForSub = true;
-        break;
-      }
-    }
-
-    if (!allowedForSub) {
-      for (const rule of allowGlobRules) {
-        if (matchesGlob(rule.pattern, sub)) {
-          allowedForSub = true;
-          break;
-        }
-      }
-    }
-
-    if (!allowedForSub) {
-      return 'undecided';
-    }
-  }
-
-  return PermissionEffect.ALLOW;
+  // 3. Compound commands require every subcommand to match an allow rule.
+  const allAllowed = subcommands.every((sub) =>
+    isSubcommandAllowed(sub, allowExactRules, allowGlobRules),
+  );
+  return allAllowed ? PermissionEffect.ALLOW : 'undecided';
 };

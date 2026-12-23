@@ -51,11 +51,20 @@ type OpenspecOperation = {
 
 type OpenspecPath = Record<string, OpenspecOperation>;
 
-const isOpenspecInfo = (data: unknown): data is OpenspecInfo =>
-  data !== null && typeof data === 'object' && (data as Record<string, unknown>).openapi !== undefined;
+const asRecord = (value: unknown): Record<string, unknown> | null =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
 
-const isOpenspecPaths = (data: unknown): data is Record<string, OpenspecPath> =>
-  data !== null && typeof data === 'object' && typeof (data as Record<string, unknown>).paths === 'object';
+const isOpenspecInfo = (data: unknown): data is OpenspecInfo => {
+  const record = asRecord(data);
+  return record !== null && record.openapi !== undefined;
+};
+
+const isOpenspecPaths = (data: unknown): data is { paths: Record<string, OpenspecPath> } => {
+  const record = asRecord(data);
+  return record !== null && asRecord(record.paths) !== null;
+};
 
 export const createOpenspecTool = (env: ToolEnvironment): Tool<OpenspecArgs, string> => {
   const { workspace } = env;
@@ -147,41 +156,35 @@ function parseYamlSimple(content: string): unknown {
 
 const getOpenspecInfo = (data: unknown): string => {
   let result = '📊 Openspec Information:\n';
-
-  if (isOpenspecInfo(data)) {
-    const info = (data as Record<string, unknown>).info as Record<string, unknown> | undefined;
-    const title = typeof info?.title === 'string' ? info.title : 'N/A';
-    const version = typeof info?.version === 'string' ? info.version : 'N/A';
-    const description = typeof info?.description === 'string' ? info.description : 'N/A';
-    const openapi = typeof (data as Record<string, unknown>).openapi === 'string' ? (data as Record<string, unknown>).openapi : 'N/A';
-
-    result += `\n  Title: ${title}\n`;
-    result += `  Version: ${version}\n`;
-    result += `  OpenAPI Version: ${openapi}\n`;
-    result += `  Description: ${description}`;
-  } else {
-    result += '\n  ⚠️  File is not in valid OpenAPI format (missing "openapi" field)';
+  if (!isOpenspecInfo(data)) {
+    return `${result}\n  ⚠️  File is not in valid OpenAPI format (missing "openapi" field)`;
   }
 
+  const record = asRecord(data);
+  const info = asRecord(record?.info);
+  const title = typeof info?.title === 'string' ? info.title : 'N/A';
+  const version = typeof info?.version === 'string' ? info.version : 'N/A';
+  const description = typeof info?.description === 'string' ? info.description : 'N/A';
+  const openapi = typeof record?.openapi === 'string' ? record.openapi : 'N/A';
+
+  result += `\n  Title: ${title}\n`;
+  result += `  Version: ${version}\n`;
+  result += `  OpenAPI Version: ${openapi}\n`;
+  result += `  Description: ${description}`;
   return result;
 };
 
 const getOpenspecPaths = (data: unknown): string => {
-  let result = '📍 Available Paths:\n';
-
-  if (isOpenspecPaths(data)) {
-    const paths = Object.keys(data.paths || {});
-    if (paths.length === 0) {
-      return '  No paths found in the openspec.\n';
-    }
-    paths.forEach((p) => {
-      result += `  - ${p}\n`;
-    });
-  } else {
-    result += '\n  ⚠️  File is not in valid OpenAPI format (missing "paths" field)';
+  const header = '📍 Available Paths:\n';
+  if (!isOpenspecPaths(data)) {
+    return `${header}\n  ⚠️  File is not in valid OpenAPI format (missing "paths" field)`;
   }
 
-  return result;
+  const paths = Object.keys(data.paths);
+  if (paths.length === 0) {
+    return '  No paths found in the openspec.\n';
+  }
+  return `${header}${paths.map((p) => `  - ${p}\n`).join('')}`;
 };
 
 const getOpenspecOperations = (data: unknown, pathFilter?: string): string => {
@@ -230,57 +233,48 @@ const getOpenspecOperations = (data: unknown, pathFilter?: string): string => {
 };
 
 const validateOpenspec = (data: unknown): string => {
-  if (!data || typeof data !== 'object') {
+  const record = asRecord(data);
+  if (!record) {
     return '⚠️  The file contains invalid content. Expected a JSON/YAML object.\n';
   }
 
   const errors: string[] = [];
   const warnings: string[] = [];
 
-  const hasOpenapi = 'openapi' in (data as Record<string, unknown>);
-  const hasInfo = 'info' in (data as Record<string, unknown>);
-  const hasPaths = 'paths' in (data as Record<string, unknown>);
-
-  if (!hasOpenapi) {
+  if (!('openapi' in record)) {
     errors.push('  ❌ Missing required field: "openapi" (e.g., "3.0.0")');
   }
 
-  if (!hasInfo) {
+  if (!('info' in record)) {
     warnings.push('  ⚠️  Missing recommended field: "info" (general specification information)');
   } else {
-    const info = (data as Record<string, unknown>).info as Record<string, unknown> | undefined;
+    const info = asRecord(record.info);
     if (info) {
       if (!info.title) warnings.push('  ⚠️  Info.title is typically recommended');
       if (!info.version) warnings.push('  ⚠️  Info.version is required if Info object exists');
     }
   }
 
-  if (!hasPaths) {
+  if (!('paths' in record)) {
     errors.push('  ❌ Missing required field: "paths" (endpoint definitions)');
   } else {
-    const paths = (data as Record<string, unknown>).paths;
-    if (typeof paths !== 'object' || paths === null) {
+    const paths = asRecord(record.paths);
+    if (!paths) {
       errors.push('  ❌ Paths field must be an object');
-    } else {
-      const pathCount = Object.keys(paths).length;
-      if (pathCount === 0) {
-        warnings.push('  ⚠️  Paths object is empty');
-      }
+    } else if (Object.keys(paths).length === 0) {
+      warnings.push('  ⚠️  Paths object is empty');
     }
   }
 
   let result = '🔍 Openspec Validation:\n\n';
-
   if (errors.length === 0 && warnings.length === 0) {
-    result += '  ✅ No critical or warning issues found.\n';
-  } else {
-    if (errors.length > 0) {
-      result += '\n  Errors:\n' + errors.join('') + '\n';
-    }
-    if (warnings.length > 0) {
-      result += '\n  Warnings:\n' + warnings.join('') + '\n';
-    }
+    return `${result}  ✅ No critical or warning issues found.\n`;
   }
-
+  if (errors.length > 0) {
+    result += `\n  Errors:\n${errors.join('')}\n`;
+  }
+  if (warnings.length > 0) {
+    result += `\n  Warnings:\n${warnings.join('')}\n`;
+  }
   return result;
 };

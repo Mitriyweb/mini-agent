@@ -42,21 +42,31 @@ export enum PermissionDecisionKind {
   DENY = 'deny',
 }
 
+export type PermissionEvaluationResult = PermissionEffect | 'undecided';
+
+export interface PatternCandidate {
+  label: string;
+  pattern: string;
+  match: PermissionMatchKind;
+}
+
 export interface PermissionDecision {
   kind: PermissionDecisionKind;
   pattern?: string;
   match?: PermissionMatchKind;
 }
 
+export type PermissionDecisionResponse = PermissionDecision | boolean;
+
 export interface PermissionPromptContext {
   description: string;
   command?: string;
-  candidates: { label: string; pattern: string; match: PermissionMatchKind }[];
+  candidates: PatternCandidate[];
 }
 
 export type AskDecisionCallback = (
   context: PermissionPromptContext
-) => Promise<PermissionDecision | boolean> | PermissionDecision | boolean;
+) => Promise<PermissionDecisionResponse> | PermissionDecisionResponse;
 
 export interface PermissionsOptions {
   autoApprove?: boolean;

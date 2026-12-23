@@ -180,6 +180,55 @@ export interface DelegateBatchOptions {
   ) => Promise<void> | void;
 }
 
+const runSingleSubtask = async (
+  spec: DelegatedTaskSpec,
+  index: number,
+  options: DelegateBatchOptions,
+  controllers: Set<AbortController>,
+): Promise<ChildTaskResult> => {
+  const controller = new AbortController();
+  controllers.add(controller);
+  const abortChild = () => controller.abort();
+
+  if (options.signal?.aborted) {
+    controller.abort();
+  } else {
+    options.signal?.addEventListener('abort', abortChild, { once: true });
+  }
+
+  const base = { index, task: spec.task, access: spec.access, maxSteps: spec.maxSteps };
+  await options.onEvent?.(SubagentPhase.Start, base);
+  try {
+    const outcome = await options.runChild({
+      task: spec.task,
+      access: spec.access,
+      maxSteps: spec.maxSteps,
+      signal: controller.signal,
+    });
+    const result: ChildTaskResult = {
+      ...base,
+      status: outcome.status,
+      text: outcome.text,
+      error: outcome.error,
+      usageSummary: outcome.usageSummary,
+    };
+    await options.onEvent?.(SubagentPhase.Finish, result);
+    return result;
+  } catch (error) {
+    const aborted = controller.signal.aborted || options.signal?.aborted === true;
+    const result: ChildTaskResult = {
+      ...base,
+      status: aborted ? 'interrupted' : 'failed',
+      error: error instanceof Error ? error.message : String(error),
+    };
+    await options.onEvent?.(SubagentPhase.Finish, result);
+    return result;
+  } finally {
+    controllers.delete(controller);
+    options.signal?.removeEventListener('abort', abortChild);
+  }
+};
+
 /**
  * Run delegated tasks with a bounded number of concurrent children.
  * Parent cancellation is propagated to every running child; tasks that never
@@ -206,44 +255,7 @@ export const runDelegatedBatch = async (
       if (options.signal?.aborted) break;
       const index = nextIndex;
       nextIndex += 1;
-      const spec = specs[index];
-      const controller = new AbortController();
-      controllers.add(controller);
-      const abortChild = () => controller.abort();
-      if (options.signal?.aborted) controller.abort();
-      else options.signal?.addEventListener('abort', abortChild, { once: true });
-
-      const base = { index, task: spec.task, access: spec.access, maxSteps: spec.maxSteps };
-      await options.onEvent?.(SubagentPhase.Start, base);
-      try {
-        const outcome = await options.runChild({
-          task: spec.task,
-          access: spec.access,
-          maxSteps: spec.maxSteps,
-          signal: controller.signal,
-        });
-        const result: ChildTaskResult = {
-          ...base,
-          status: outcome.status,
-          text: outcome.text,
-          error: outcome.error,
-          usageSummary: outcome.usageSummary,
-        };
-        results[index] = result;
-        await options.onEvent?.(SubagentPhase.Finish, result);
-      } catch (error) {
-        const aborted = controller.signal.aborted || options.signal?.aborted === true;
-        const result: ChildTaskResult = {
-          ...base,
-          status: aborted ? 'interrupted' : 'failed',
-          error: error instanceof Error ? error.message : String(error),
-        };
-        results[index] = result;
-        await options.onEvent?.(SubagentPhase.Finish, result);
-      } finally {
-        controllers.delete(controller);
-        options.signal?.removeEventListener('abort', abortChild);
-      }
+      results[index] = await runSingleSubtask(specs[index], index, options, controllers);
     }
   });
 

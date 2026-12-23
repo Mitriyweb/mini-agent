@@ -20,6 +20,7 @@ import {
   PermissionDecisionKind,
   PermissionEffect,
   PermissionMatchKind,
+  PermissionMode,
   type PermissionRule,
 } from '../src/types/permissions.ts';
 import { TrustKind } from '../src/types/tools.ts';
@@ -391,6 +392,32 @@ describe('Bypass permission mode', () => {
 
     expect(await permissions.approve(pathTool, { path: 'inside.txt' })).toBe(true);
     expect(await permissions.approve(pathTool, { path: '../outside.txt' })).toBe(false);
+    permissions.close();
+  });
+
+  it('command-scoped tools that escape the trust root fail closed in bypass', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mini-agent-cmd-root-'));
+    const workspace = { root: dir, gitRoot: dir } as Parameters<typeof createPermissions>[1];
+    const commandTool = {
+      needsApproval: true,
+      trust: TrustKind.COMMAND,
+      definition: {
+        type: 'function' as const,
+        function: { name: 'bash', description: 'Run command', parameters: {} },
+      },
+      describe: () => 'run command',
+    };
+    const permissions = createPermissions(
+      {
+        permissionMode: PermissionMode.BYPASS,
+        configPath: path.join(dir, 'perms.json'),
+        globalConfigPath: path.join(dir, 'global-perms.json'),
+      },
+      workspace,
+    );
+
+    expect(await permissions.approve(commandTool, { command: 'ls ./src' })).toBe(true);
+    expect(await permissions.approve(commandTool, { command: 'cat ../secret.txt' })).toBe(false);
     permissions.close();
   });
 

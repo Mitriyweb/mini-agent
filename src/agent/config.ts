@@ -14,7 +14,7 @@ import { resolveProfile } from './profiles.ts';
 import { resolveSubagentsConfig, validateSubagentsConfig, type SubagentsConfig } from './subagents.ts';
 import { PermissionMode } from '../types/permissions.ts';
 
-export { type RetryConfig } from '../types/llm.ts';
+export type { RetryConfig } from '../types/llm.ts';
 export type { PermissionMode } from '../types/permissions.ts';
 
 /**
@@ -38,71 +38,65 @@ export const DEFAULT_RETRY_CONFIG: RetryConfig = {
   maxDelayMs: 30000,
 };
 
+const assertOptionalBoolean = (value: unknown, field: string): void => {
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw new Error(`${field} must be a boolean (true/false), got: ${typeof value} (${value})`);
+  }
+};
+
+const assertOptionalString = (value: unknown, field: string): void => {
+  if (value !== undefined && typeof value !== 'string') {
+    throw new Error(`${field} must be a string, got: ${typeof value}`);
+  }
+};
+
+const assertOptionalInt = (value: unknown, field: string, min: number): void => {
+  if (value === undefined) return;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min) {
+    const label = min === 1 ? 'a positive integer >= 1' : `a non-negative integer >= ${min}`;
+    throw new Error(`${field} must be ${label}, got: ${value}`);
+  }
+};
+
+const assertOptionalFiniteNumber = (value: unknown, field: string, min: number): void => {
+  if (value === undefined) return;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min) {
+    throw new Error(`${field} must be a finite number >= ${min}, got: ${value}`);
+  }
+};
+
 export const validateRetryConfig = (config: Partial<RetryConfig>): void => {
-  if (config.enabled !== undefined) {
-    if (typeof config.enabled !== 'boolean') {
-      throw new Error(`retry.enabled must be a boolean (true/false), got: ${typeof config.enabled} (${config.enabled})`);
-    }
-  }
-  if (config.maxAttempts !== undefined) {
-    if (!Number.isInteger(config.maxAttempts) || config.maxAttempts < 1) {
-      throw new Error(`retry.maxAttempts must be a positive integer >= 1, got: ${config.maxAttempts}`);
-    }
-  }
-  if (config.initialDelayMs !== undefined) {
-    if (!Number.isInteger(config.initialDelayMs) || config.initialDelayMs < 0) {
-      throw new Error(`retry.initialDelayMs must be a non-negative integer >= 0, got: ${config.initialDelayMs}`);
-    }
-  }
-  if (config.backoffFactor !== undefined) {
-    if (typeof config.backoffFactor !== 'number' || !Number.isFinite(config.backoffFactor) || config.backoffFactor < 1) {
-      throw new Error(`retry.backoffFactor must be a finite number >= 1, got: ${config.backoffFactor}`);
-    }
-  }
-  if (config.maxDelayMs !== undefined) {
-    if (!Number.isInteger(config.maxDelayMs) || config.maxDelayMs < 0) {
-      throw new Error(`retry.maxDelayMs must be a non-negative integer >= 0, got: ${config.maxDelayMs}`);
-    }
-    if (config.initialDelayMs !== undefined && config.maxDelayMs < config.initialDelayMs) {
-      throw new Error(`retry.maxDelayMs (${config.maxDelayMs}) cannot be less than retry.initialDelayMs (${config.initialDelayMs})`);
-    }
+  assertOptionalBoolean(config.enabled, 'retry.enabled');
+  assertOptionalInt(config.maxAttempts, 'retry.maxAttempts', 1);
+  assertOptionalInt(config.initialDelayMs, 'retry.initialDelayMs', 0);
+  assertOptionalFiniteNumber(config.backoffFactor, 'retry.backoffFactor', 1);
+  assertOptionalInt(config.maxDelayMs, 'retry.maxDelayMs', 0);
+
+  if (
+    config.maxDelayMs !== undefined &&
+    config.initialDelayMs !== undefined &&
+    config.maxDelayMs < config.initialDelayMs
+  ) {
+    throw new Error(`retry.maxDelayMs (${config.maxDelayMs}) cannot be less than retry.initialDelayMs (${config.initialDelayMs})`);
   }
 };
 
 export const validateAuditConfig = (config: Partial<AuditConfig>): void => {
-  if (config.enabled !== undefined && typeof config.enabled !== 'boolean') {
-    throw new Error(`audit.enabled must be a boolean (true/false), got: ${typeof config.enabled} (${config.enabled})`);
-  }
-  if (config.filePath !== undefined && typeof config.filePath !== 'string') {
-    throw new Error(`audit.filePath must be a string, got: ${typeof config.filePath}`);
-  }
+  assertOptionalBoolean(config.enabled, 'audit.enabled');
+  assertOptionalString(config.filePath, 'audit.filePath');
 };
 
 export const validateReviewConfig = (config: Partial<ReviewConfig>): void => {
   if (config.enabled === true && !config.authorizedProvider) {
     throw new Error('review.authorizedProvider must be configured when review is enabled');
   }
-  if (config.authorizedProvider !== undefined && typeof config.authorizedProvider !== 'string') {
-    throw new Error(`review.authorizedProvider must be a string, got: ${typeof config.authorizedProvider}`);
-  }
+  assertOptionalString(config.authorizedProvider, 'review.authorizedProvider');
   if (config.authorizedProvider && config.authorizedProvider.trim().length === 0) {
     throw new Error('review.authorizedProvider cannot be an empty string');
   }
-  if (config.retries?.maxAttempts !== undefined) {
-    if (!Number.isInteger(config.retries.maxAttempts) || config.retries.maxAttempts < 1) {
-      throw new Error(`review.retries.maxAttempts must be a positive integer >= 1, got: ${config.retries.maxAttempts}`);
-    }
-  }
-  if (config.retries?.initialDelayMs !== undefined) {
-    if (!Number.isInteger(config.retries.initialDelayMs) || config.retries.initialDelayMs < 0) {
-      throw new Error(`review.retries.initialDelayMs must be a non-negative integer >= 0, got: ${config.retries.initialDelayMs}`);
-    }
-  }
-  if (config.retries?.backoffFactor !== undefined) {
-    if (typeof config.retries.backoffFactor !== 'number' || !Number.isFinite(config.retries.backoffFactor) || config.retries.backoffFactor < 1) {
-      throw new Error(`review.retries.backoffFactor must be a finite number >= 1, got: ${config.retries.backoffFactor}`);
-    }
-  }
+  assertOptionalInt(config.retries?.maxAttempts, 'review.retries.maxAttempts', 1);
+  assertOptionalInt(config.retries?.initialDelayMs, 'review.retries.initialDelayMs', 0);
+  assertOptionalFiniteNumber(config.retries?.backoffFactor, 'review.retries.backoffFactor', 1);
 };
 
 export interface Config {
@@ -123,40 +117,63 @@ export const getConfig = (): Config => {
   };
 };
 
+export interface FileLoggingConfig {
+  level?: LogLevel;
+  filePath?: string;
+}
+
+export interface FileAuditConfig {
+  enabled?: boolean;
+  filePath?: string;
+}
+
+export interface FileCostTrackingConfig {
+  enabled?: boolean;
+  currency?: string;
+  pricing?: ModelPricing;
+  models?: Record<string, ModelPricing>;
+}
+
+export interface FileSkillsConfig {
+  enabled?: boolean;
+  allow?: string[];
+  deny?: string[];
+}
+
+export interface FileSystemPromptConfig {
+  enabled?: boolean;
+  path?: string;
+}
+
+export interface FileExternalReviewConfig {
+  enabled?: boolean;
+  authorized_provider?: string;
+  authorizedProvider?: string;
+  retries?: {
+    maxAttempts?: number;
+    initialDelayMs?: number;
+    backoffFactor?: number;
+  };
+}
+
+export interface FileSubagentsConfig {
+  enabled?: boolean;
+  maxConcurrency?: number;
+  max_concurrency?: number;
+  maxSteps?: number;
+  max_steps?: number;
+  allowNested?: boolean;
+  allow_nested?: boolean;
+}
+
 export interface FileConfigSchema {
-  logging?: {
-    level?: LogLevel;
-    filePath?: string;
-  };
-  audit?: {
-    enabled?: boolean;
-    filePath?: string;
-  };
-  cost_tracking?: {
-    enabled?: boolean;
-    currency?: string;
-    pricing?: ModelPricing;
-    models?: Record<string, ModelPricing>;
-  };
-  costTracking?: {
-    enabled?: boolean;
-    currency?: string;
-    pricing?: ModelPricing;
-    models?: Record<string, ModelPricing>;
-  };
-  skills?: {
-    enabled?: boolean;
-    allow?: string[];
-    deny?: string[];
-  };
-  system_prompt?: {
-    enabled?: boolean;
-    path?: string;
-  };
-  systemPrompt?: {
-    enabled?: boolean;
-    path?: string;
-  };
+  logging?: FileLoggingConfig;
+  audit?: FileAuditConfig;
+  cost_tracking?: FileCostTrackingConfig;
+  costTracking?: FileCostTrackingConfig;
+  skills?: FileSkillsConfig;
+  system_prompt?: FileSystemPromptConfig;
+  systemPrompt?: FileSystemPromptConfig;
   provider?: string;
   model?: string;
   url?: string;
@@ -170,35 +187,9 @@ export interface FileConfigSchema {
   quality_gates?: unknown;
   qualityGates?: unknown;
   retry?: Partial<RetryConfig>;
-  external_review?: {
-    enabled?: boolean;
-    authorized_provider?: string;
-    authorizedProvider?: string;
-    retries?: {
-      maxAttempts?: number;
-      initialDelayMs?: number;
-      backoffFactor?: number;
-    };
-  };
-  externalReview?: {
-    enabled?: boolean;
-    authorized_provider?: string;
-    authorizedProvider?: string;
-    retries?: {
-      maxAttempts?: number;
-      initialDelayMs?: number;
-      backoffFactor?: number;
-    };
-  };
-  subagents?: {
-    enabled?: boolean;
-    maxConcurrency?: number;
-    max_concurrency?: number;
-    maxSteps?: number;
-    max_steps?: number;
-    allowNested?: boolean;
-    allow_nested?: boolean;
-  };
+  external_review?: FileExternalReviewConfig;
+  externalReview?: FileExternalReviewConfig;
+  subagents?: FileSubagentsConfig;
   providers?: Record<string, unknown>;
 }
 
@@ -302,6 +293,42 @@ export const deepMergeFileConfigs = (
   return mergeValues(base, override) as FileConfigSchema;
 };
 
+const detectStrayUserConfigs = (
+  root: string,
+  fixCommand: string,
+  issues?: ConfigIssue[],
+): void => {
+  if (!issues) return;
+  try {
+    const stray = fs
+      .readdirSync(root)
+      .filter((name) => !CONFIG_FILE_NAMES.includes(name) && looksLikeConfigFile(name))
+      .map((name) => path.join(root, name))
+      .filter((file) => {
+        try {
+          return fs.statSync(file).isFile();
+        } catch {
+          return false;
+        }
+      });
+
+    const target = path.join(root, 'mini-agent.config.yaml');
+    for (const file of stray) {
+      issues.push({
+        kind: 'unrecognized-name',
+        path: file,
+        message: `Found '${file}' but mini-agent reads only ${CONFIG_FILE_NAMES.join(', ')} in this directory. This file is not applied.`,
+        fixCommand:
+          stray.length === 1
+            ? `mv "${file}" "${target}"`
+            : `${fixCommand} (or rename '${path.basename(file)}' to 'mini-agent.config.yaml')`,
+      });
+    }
+  } catch {
+    // Missing/unreadable user config directory: nothing to diagnose.
+  }
+};
+
 export const loadConfigFile = (
   workspaceRoot?: string,
   explicitPath?: string,
@@ -315,16 +342,13 @@ export const loadConfigFile = (
     ? [path.resolve(root, explicitPath)]
     : CONFIG_FILE_NAMES.map((name) => path.join(root, name));
 
-  let loaded = false;
   for (const candidate of candidates) {
     if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) continue;
     try {
       const raw = fs.readFileSync(candidate, 'utf8');
-      const parsed = candidate.endsWith('.json')
+      return candidate.endsWith('.json')
         ? (JSON.parse(raw) as FileConfigSchema)
         : ((parseYaml(raw) as FileConfigSchema) || {});
-      loaded = true;
-      return parsed;
     } catch (err) {
       if (explicitPath) {
         throw new Error(`Failed to parse configuration file at '${candidate}': ${err}`);
@@ -340,247 +364,169 @@ export const loadConfigFile = (
 
   // A user-level config with a slightly different file name is a common
   // footgun (the file exists but is never read). Point at the exact rename.
-  if (isUserLayer && !loaded) {
-    try {
-      const stray = fs.readdirSync(root)
-        .filter((name) => !CONFIG_FILE_NAMES.includes(name) && looksLikeConfigFile(name))
-        .map((name) => path.join(root, name))
-        .filter((file) => {
-          try {
-            return fs.statSync(file).isFile();
-          } catch {
-            return false;
-          }
-        });
-      const target = path.join(root, 'mini-agent.config.yaml');
-      for (const file of stray) {
-        issues?.push({
-          kind: 'unrecognized-name',
-          path: file,
-          message: `Found '${file}' but mini-agent reads only ${CONFIG_FILE_NAMES.join(', ')} in this directory. This file is not applied.`,
-          fixCommand: stray.length === 1
-            ? `mv "${file}" "${target}"`
-            : `${fixCommand} (or rename '${path.basename(file)}' to 'mini-agent.config.yaml')`,
-        });
-      }
-    } catch {
-      // Missing/unreadable user config directory: nothing to diagnose.
-    }
+  if (isUserLayer) {
+    detectStrayUserConfigs(root, fixCommand, issues);
   }
 
   return {};
 };
 
-export const resolveAgentConfig = (
-  cliOverrides: PartialAgentConfig = {},
-  workspaceRoot?: string,
-  issues?: ConfigIssue[],
-): AgentResolvedConfig => {
-  // Layered file config: the user-level file provides application-wide
-  // defaults and the workspace file (or an explicit --config target) wins
-  // per key. Profile/env/CLI layers still override both.
-  const userFileConfig = loadConfigFile(resolveUserConfigDir(), undefined, issues);
-  const workspaceFileConfig = loadConfigFile(workspaceRoot, cliOverrides.configPath, issues);
-  const fileConfig = deepMergeFileConfigs(userFileConfig, workspaceFileConfig);
+type ProfileConfigOverrides = Omit<PartialAgentConfig, 'autoApprove' | 'configPath'>;
 
-  // Resolve profile overrides (defaults < user file < workspace file <
-  // profile < env < CLI). The profile layer sits between file config and
-  // env/CLI so explicit user flags always win. autoApprove and configPath are
-  // excluded from profiles.
-  const profileOverrides = cliOverrides.profile ? resolveProfile(cliOverrides.profile) : {};
+const readEnvFlagTrue = (name: string): boolean | undefined =>
+  process.env[name] !== undefined ? process.env[name] === 'true' : undefined;
 
-  // Defaults
-  const defaultLogging: LoggingConfig = { level: 'normal', filePath: path.join(process.cwd(), 'mini-agent.log') };
-  const defaultAudit: AuditConfig = { enabled: true };
-  const defaultCostTracking: CostTrackingConfig = { enabled: false, currency: 'USD', models: {} };
-  const defaultSkills: SkillsConfig = { enabled: true, allow: [], deny: [] };
-  const defaultSystemPrompt: SystemPromptConfig = { enabled: true };
+const readEnvFlagNotFalse = (name: string): boolean | undefined =>
+  process.env[name] !== undefined
+    ? process.env[name] !== 'false' && process.env[name] !== '0'
+    : undefined;
 
-  // File values
-  const fileLogging = fileConfig.logging;
-  const fileAudit = fileConfig.audit;
-  validateAuditConfig(fileAudit ?? {});
-  validateAuditConfig(cliOverrides.audit ?? {});
-  const envLogFile = (process.env.MINI_AGENT_LOG_FILE || process.env.LOG_FILE) as string | undefined;
-  const fileCost = fileConfig.cost_tracking ?? fileConfig.costTracking;
-  const fileSkills = fileConfig.skills;
-  const fileSysPrompt = fileConfig.system_prompt ?? fileConfig.systemPrompt;
-  const qualityGates = cliOverrides.qualityGates ?? normalizeQualityGatesConfig(fileConfig.quality_gates ?? fileConfig.qualityGates);
+const readEnvInt = (name: string): number | undefined => {
+  const raw = process.env[name];
+  return raw !== undefined ? parseInt(raw, 10) : undefined;
+};
 
-  // Environment variable overrides
+const resolveLoggingSection = (
+  cliOverrides: PartialAgentConfig,
+  profileOverrides: ProfileConfigOverrides,
+  fileConfig: FileConfigSchema,
+): LoggingConfig => {
+  const defaultLevel: LogLevel = 'normal';
+  const defaultFilePath = path.join(process.cwd(), 'mini-agent.log');
   const envLogLevel = (process.env.MINI_AGENT_LOG_LEVEL || process.env.LOG_LEVEL) as LogLevel | undefined;
-  const envCostTracking = process.env.MINI_AGENT_COST_TRACKING !== undefined
-    ? process.env.MINI_AGENT_COST_TRACKING === 'true'
-    : undefined;
-  const envSkillsEnabled = process.env.MINI_AGENT_SKILLS_ENABLED !== undefined
-    ? process.env.MINI_AGENT_SKILLS_ENABLED === 'true'
-    : undefined;
-  const envSystemPromptEnabled = process.env.MINI_AGENT_SYSTEM_PROMPT_ENABLED !== undefined
-    ? process.env.MINI_AGENT_SYSTEM_PROMPT_ENABLED === 'true'
-    : undefined;
+  const envLogFile = (process.env.MINI_AGENT_LOG_FILE || process.env.LOG_FILE) || undefined;
 
-  // Merge Logging (Defaults < Config File < Profile < Env < CLI)
   const level: LogLevel =
     cliOverrides.logging?.level ??
     envLogLevel ??
-    (profileOverrides as PartialAgentConfig).logging?.level ??
-    fileLogging?.level ??
-    defaultLogging.level;
+    profileOverrides.logging?.level ??
+    fileConfig.logging?.level ??
+    defaultLevel;
 
-  const filePath: string | undefined =
+  const filePath =
     cliOverrides.logging?.filePath ??
     envLogFile ??
-    (profileOverrides as PartialAgentConfig).logging?.filePath ??
-    fileLogging?.filePath ??
-    (level === 'off' ? undefined : defaultLogging.filePath);
+    profileOverrides.logging?.filePath ??
+    fileConfig.logging?.filePath ??
+    (level === 'off' ? undefined : defaultFilePath);
 
-  // Merge Audit (Defaults < Config File < Env < CLI). The audit trail is
-  // independent of `logging.level`; disable it explicitly with audit.enabled.
-  const envAuditEnabled = process.env.MINI_AGENT_AUDIT_ENABLED !== undefined
-    ? process.env.MINI_AGENT_AUDIT_ENABLED === 'true'
-    : undefined;
-  const envAuditFile = process.env.MINI_AGENT_AUDIT_FILE;
+  return { level, filePath };
+};
 
-  const auditEnabled: boolean =
+const resolveAuditSection = (
+  cliOverrides: PartialAgentConfig,
+  fileConfig: FileConfigSchema,
+): AuditConfig => {
+  const fileAudit = fileConfig.audit;
+  validateAuditConfig(fileAudit ?? {});
+  validateAuditConfig(cliOverrides.audit ?? {});
+
+  // Audit trail is independent of `logging.level`; disable it explicitly with audit.enabled.
+  const enabled =
     cliOverrides.audit?.enabled ??
-    envAuditEnabled ??
+    readEnvFlagTrue('MINI_AGENT_AUDIT_ENABLED') ??
     fileAudit?.enabled ??
-    defaultAudit.enabled;
+    true;
 
-  const auditFilePath: string | undefined =
+  const filePath =
     cliOverrides.audit?.filePath ??
-    envAuditFile ??
+    process.env.MINI_AGENT_AUDIT_FILE ??
     fileAudit?.filePath;
 
-  // Merge Cost Tracking
-  const costEnabled: boolean =
-    cliOverrides.costTracking?.enabled ??
-    envCostTracking ??
-    fileCost?.enabled ??
-    defaultCostTracking.enabled;
+  return { enabled, filePath };
+};
 
-  const costCurrency: string =
-    cliOverrides.costTracking?.currency ??
-    fileCost?.currency ??
-    defaultCostTracking.currency ??
-    'USD';
+const resolveCostTrackingSection = (
+  cliOverrides: PartialAgentConfig,
+  fileConfig: FileConfigSchema,
+): CostTrackingConfig => {
+  const fileCost = fileConfig.cost_tracking ?? fileConfig.costTracking;
+  return {
+    enabled:
+      cliOverrides.costTracking?.enabled ??
+      readEnvFlagTrue('MINI_AGENT_COST_TRACKING') ??
+      fileCost?.enabled ??
+      false,
+    currency: cliOverrides.costTracking?.currency ?? fileCost?.currency ?? 'USD',
+    pricing: cliOverrides.costTracking?.pricing ?? fileCost?.pricing,
+    models: { ...(fileCost?.models ?? {}), ...(cliOverrides.costTracking?.models ?? {}) },
+  };
+};
 
-  const costPricing = cliOverrides.costTracking?.pricing ?? fileCost?.pricing;
-  const costModels = { ...(fileCost?.models ?? {}), ...(cliOverrides.costTracking?.models ?? {}) };
+const resolveSkillsSection = (
+  cliOverrides: PartialAgentConfig,
+  profileOverrides: ProfileConfigOverrides,
+  fileConfig: FileConfigSchema,
+): SkillsConfig => {
+  const fileSkills = fileConfig.skills;
+  return {
+    enabled:
+      cliOverrides.skills?.enabled ??
+      readEnvFlagTrue('MINI_AGENT_SKILLS_ENABLED') ??
+      profileOverrides.skills?.enabled ??
+      fileSkills?.enabled ??
+      true,
+    allow: cliOverrides.skills?.allow ?? profileOverrides.skills?.allow ?? fileSkills?.allow ?? [],
+    deny: cliOverrides.skills?.deny ?? profileOverrides.skills?.deny ?? fileSkills?.deny ?? [],
+  };
+};
 
-  // Merge Skills (Defaults < Config File < Profile < Env < CLI)
-  const skillsEnabled: boolean =
-    cliOverrides.skills?.enabled ??
-    envSkillsEnabled ??
-    (profileOverrides as PartialAgentConfig).skills?.enabled ??
-    fileSkills?.enabled ??
-    defaultSkills.enabled;
+const resolveSystemPromptSection = (
+  cliOverrides: PartialAgentConfig,
+  profileOverrides: ProfileConfigOverrides,
+  fileConfig: FileConfigSchema,
+): SystemPromptConfig => {
+  const fileSysPrompt = fileConfig.system_prompt ?? fileConfig.systemPrompt;
+  return {
+    enabled:
+      cliOverrides.systemPrompt?.enabled ??
+      readEnvFlagTrue('MINI_AGENT_SYSTEM_PROMPT_ENABLED') ??
+      profileOverrides.systemPrompt?.enabled ??
+      fileSysPrompt?.enabled ??
+      true,
+    path: cliOverrides.systemPrompt?.path ?? profileOverrides.systemPrompt?.path ?? fileSysPrompt?.path,
+  };
+};
 
-  const skillsAllow =
-    cliOverrides.skills?.allow ??
-    (profileOverrides as PartialAgentConfig).skills?.allow ??
-    fileSkills?.allow ??
-    defaultSkills.allow;
-  const skillsDeny =
-    cliOverrides.skills?.deny ??
-    (profileOverrides as PartialAgentConfig).skills?.deny ??
-    fileSkills?.deny ??
-    defaultSkills.deny;
+const resolveRetrySection = (
+  cliOverrides: PartialAgentConfig,
+  profileOverrides: ProfileConfigOverrides,
+  fileConfig: FileConfigSchema,
+): RetryConfig => {
+  const envRetryEnabled = readEnvFlagNotFalse('MINI_AGENT_RETRY');
+  const envRetryAttempts = readEnvInt('MINI_AGENT_RETRY_ATTEMPTS');
 
-  // Merge System Prompt (Defaults < Config File < Profile < Env < CLI)
-  const sysPromptEnabled: boolean =
-    cliOverrides.systemPrompt?.enabled ??
-    envSystemPromptEnabled ??
-    (profileOverrides as PartialAgentConfig).systemPrompt?.enabled ??
-    fileSysPrompt?.enabled ??
-    defaultSystemPrompt.enabled;
-
-  const sysPromptPath =
-    cliOverrides.systemPrompt?.path ??
-    (profileOverrides as PartialAgentConfig).systemPrompt?.path ??
-    fileSysPrompt?.path;
-
-  // Standard settings
-  const provider =
-    cliOverrides.provider ??
-    process.env.PROVIDER ??
-    fileConfig.provider ??
-    process.env.PROVIDER;
-
-  const model =
-    cliOverrides.model ??
-    process.env.MODEL ??
-    fileConfig.model;
-
-  const baseURL =
-    cliOverrides.baseURL ??
-    process.env.OPENAI_BASE_URL ??
-    fileConfig.baseURL ??
-    fileConfig.url;
-
-  const maxSteps =
-    cliOverrides.maxSteps ??
-    (profileOverrides as PartialAgentConfig).maxSteps ??
-    fileConfig.maxSteps ??
-    fileConfig.max_steps;
-
-  const autoApprove =
-    cliOverrides.autoApprove ??
-    (process.env.AUTO_APPROVE === 'true' ? true : undefined) ??
-    fileConfig.autoApprove ??
-    fileConfig.auto_approve;
-
-  // Permission mode: defaults < file < profile < env < CLI. Aliases
-  // (bypass/yolo/dangerous) normalize to 'bypass'; invalid values throw.
-  const permissionMode = normalizePermissionMode(
-    cliOverrides.permissionMode ??
-      process.env.MINI_AGENT_PERMISSION_MODE ??
-      (profileOverrides as PartialAgentConfig).permissionMode ??
-      fileConfig.permission_mode ??
-      fileConfig.permissionMode,
-  );
-
-  // Merge Retry Config (Defaults < Config File < Profile < Env < CLI)
-  const envRetryEnabled =
-    process.env.MINI_AGENT_RETRY !== undefined
-      ? process.env.MINI_AGENT_RETRY !== 'false' && process.env.MINI_AGENT_RETRY !== '0'
-      : undefined;
-  const envRetryAttempts =
-    process.env.MINI_AGENT_RETRY_ATTEMPTS !== undefined
-      ? parseInt(process.env.MINI_AGENT_RETRY_ATTEMPTS, 10)
-      : undefined;
-
-  const retryCandidate: Partial<RetryConfig> = {
+  const candidate: Partial<RetryConfig> = {
     ...DEFAULT_RETRY_CONFIG,
     ...(fileConfig.retry ?? {}),
-    ...((profileOverrides as PartialAgentConfig).retry ?? {}),
+    ...(profileOverrides.retry ?? {}),
     ...(envRetryEnabled !== undefined ? { enabled: envRetryEnabled } : {}),
     ...(envRetryAttempts !== undefined ? { maxAttempts: envRetryAttempts } : {}),
     ...(cliOverrides.retry ?? {}),
   };
 
-  validateRetryConfig(retryCandidate);
-  const retry: RetryConfig = {
-    enabled: retryCandidate.enabled ?? DEFAULT_RETRY_CONFIG.enabled,
-    maxAttempts: retryCandidate.maxAttempts ?? DEFAULT_RETRY_CONFIG.maxAttempts,
-    initialDelayMs: retryCandidate.initialDelayMs ?? DEFAULT_RETRY_CONFIG.initialDelayMs,
-    backoffFactor: retryCandidate.backoffFactor ?? DEFAULT_RETRY_CONFIG.backoffFactor,
-    maxDelayMs: retryCandidate.maxDelayMs ?? DEFAULT_RETRY_CONFIG.maxDelayMs,
+  validateRetryConfig(candidate);
+  return {
+    enabled: candidate.enabled ?? DEFAULT_RETRY_CONFIG.enabled,
+    maxAttempts: candidate.maxAttempts ?? DEFAULT_RETRY_CONFIG.maxAttempts,
+    initialDelayMs: candidate.initialDelayMs ?? DEFAULT_RETRY_CONFIG.initialDelayMs,
+    backoffFactor: candidate.backoffFactor ?? DEFAULT_RETRY_CONFIG.backoffFactor,
+    maxDelayMs: candidate.maxDelayMs ?? DEFAULT_RETRY_CONFIG.maxDelayMs,
   };
+};
 
-  // Merge Review Config (Defaults < Config File < Env < CLI)
+const resolveReviewSection = (
+  cliOverrides: PartialAgentConfig,
+  fileConfig: FileConfigSchema,
+): ReviewConfig => {
   const fileReview = fileConfig.external_review ?? fileConfig.externalReview;
-  const envReviewEnabled =
-    process.env.MINI_AGENT_EXTERNAL_REVIEW !== undefined
-      ? process.env.MINI_AGENT_EXTERNAL_REVIEW === 'true'
-      : undefined;
   const envReviewProvider =
     process.env.MINI_AGENT_EXTERNAL_REVIEW_PROVIDER ?? process.env.EXTERNAL_REVIEW_PROVIDER;
 
-  const reviewCandidate: Partial<ReviewConfig> = {
+  const candidate: Partial<ReviewConfig> = {
     enabled:
       cliOverrides.review?.enabled ??
-      envReviewEnabled ??
+      readEnvFlagTrue('MINI_AGENT_EXTERNAL_REVIEW') ??
       fileReview?.enabled ??
       false,
     authorizedProvider:
@@ -588,100 +534,101 @@ export const resolveAgentConfig = (
       envReviewProvider ??
       fileReview?.authorizedProvider ??
       fileReview?.authorized_provider,
-    retries: cliOverrides.review?.retries ??
-      fileReview?.retries,
+    retries: cliOverrides.review?.retries ?? fileReview?.retries,
   };
 
-  // Validate review config before returning
-  validateReviewConfig(reviewCandidate);
-
-  const review: ReviewConfig = {
-    enabled: reviewCandidate.enabled ?? false,
-    authorizedProvider: reviewCandidate.authorizedProvider,
-    retries: reviewCandidate.retries,
+  validateReviewConfig(candidate);
+  return {
+    enabled: candidate.enabled ?? false,
+    authorizedProvider: candidate.authorizedProvider,
+    retries: candidate.retries,
   };
+};
 
-  // Merge Subagents Config (Defaults < Config File < Profile < Env < CLI)
+const resolveSubagentsSection = (
+  cliOverrides: PartialAgentConfig,
+  profileOverrides: ProfileConfigOverrides,
+  fileConfig: FileConfigSchema,
+): SubagentsConfig => {
   const fileSubagents = fileConfig.subagents;
-  const envSubagentsEnabled =
-    process.env.MINI_AGENT_SUBAGENTS_ENABLED !== undefined
-      ? process.env.MINI_AGENT_SUBAGENTS_ENABLED === 'true'
-      : undefined;
-  const envSubagentsConcurrency =
-    process.env.MINI_AGENT_SUBAGENTS_MAX_CONCURRENCY !== undefined
-      ? parseInt(process.env.MINI_AGENT_SUBAGENTS_MAX_CONCURRENCY, 10)
-      : undefined;
-  const envSubagentsMaxSteps =
-    process.env.MINI_AGENT_SUBAGENTS_MAX_STEPS !== undefined
-      ? parseInt(process.env.MINI_AGENT_SUBAGENTS_MAX_STEPS, 10)
-      : undefined;
-  const envSubagentsAllowNested =
-    process.env.MINI_AGENT_SUBAGENTS_ALLOW_NESTED !== undefined
-      ? process.env.MINI_AGENT_SUBAGENTS_ALLOW_NESTED === 'true'
-      : undefined;
-
-  const subagentsCandidate: Partial<SubagentsConfig> = {
+  const candidate: Partial<SubagentsConfig> = {
     enabled:
       cliOverrides.subagents?.enabled ??
-      envSubagentsEnabled ??
-      (profileOverrides as PartialAgentConfig).subagents?.enabled ??
+      readEnvFlagTrue('MINI_AGENT_SUBAGENTS_ENABLED') ??
+      profileOverrides.subagents?.enabled ??
       fileSubagents?.enabled ??
       false,
     maxConcurrency:
       cliOverrides.subagents?.maxConcurrency ??
-      envSubagentsConcurrency ??
-      (profileOverrides as PartialAgentConfig).subagents?.maxConcurrency ??
+      readEnvInt('MINI_AGENT_SUBAGENTS_MAX_CONCURRENCY') ??
+      profileOverrides.subagents?.maxConcurrency ??
       fileSubagents?.maxConcurrency ??
       fileSubagents?.max_concurrency,
     maxSteps:
       cliOverrides.subagents?.maxSteps ??
-      envSubagentsMaxSteps ??
-      (profileOverrides as PartialAgentConfig).subagents?.maxSteps ??
+      readEnvInt('MINI_AGENT_SUBAGENTS_MAX_STEPS') ??
+      profileOverrides.subagents?.maxSteps ??
       fileSubagents?.maxSteps ??
       fileSubagents?.max_steps,
     allowNested:
       cliOverrides.subagents?.allowNested ??
-      envSubagentsAllowNested ??
-      (profileOverrides as PartialAgentConfig).subagents?.allowNested ??
+      readEnvFlagTrue('MINI_AGENT_SUBAGENTS_ALLOW_NESTED') ??
+      profileOverrides.subagents?.allowNested ??
       fileSubagents?.allowNested ??
       fileSubagents?.allow_nested ??
       false,
   };
 
-  validateSubagentsConfig(subagentsCandidate);
-  const subagents = resolveSubagentsConfig(subagentsCandidate);
+  validateSubagentsConfig(candidate);
+  return resolveSubagentsConfig(candidate);
+};
 
-  // Custom providers (file config only; validated fail-fast)
-  const customProviders = normalizeCustomProviders(fileConfig.providers);
+export const resolveAgentConfig = (
+  cliOverrides: PartialAgentConfig = {},
+  workspaceRoot?: string,
+  issues?: ConfigIssue[],
+): AgentResolvedConfig => {
+  // Precedence: defaults < user file < workspace file < profile < env < CLI.
+  const userFileConfig = loadConfigFile(resolveUserConfigDir(), undefined, issues);
+  const workspaceFileConfig = loadConfigFile(workspaceRoot, cliOverrides.configPath, issues);
+  const fileConfig = deepMergeFileConfigs(userFileConfig, workspaceFileConfig);
+
+  const profileOverrides: ProfileConfigOverrides = cliOverrides.profile
+    ? resolveProfile(cliOverrides.profile)
+    : {};
 
   return {
-    logging: { level, filePath },
-    audit: { enabled: auditEnabled, filePath: auditFilePath },
-    costTracking: {
-      enabled: costEnabled,
-      currency: costCurrency,
-      pricing: costPricing,
-      models: costModels,
-    },
-    skills: {
-      enabled: skillsEnabled,
-      allow: skillsAllow,
-      deny: skillsDeny,
-    },
-    systemPrompt: {
-      enabled: sysPromptEnabled,
-      path: sysPromptPath,
-    },
-    retry,
-    review,
-    provider,
-    model,
-    baseURL,
-    maxSteps,
-    autoApprove,
-    permissionMode,
-    qualityGates,
-    subagents,
-    customProviders,
+    logging: resolveLoggingSection(cliOverrides, profileOverrides, fileConfig),
+    audit: resolveAuditSection(cliOverrides, fileConfig),
+    costTracking: resolveCostTrackingSection(cliOverrides, fileConfig),
+    skills: resolveSkillsSection(cliOverrides, profileOverrides, fileConfig),
+    systemPrompt: resolveSystemPromptSection(cliOverrides, profileOverrides, fileConfig),
+    retry: resolveRetrySection(cliOverrides, profileOverrides, fileConfig),
+    review: resolveReviewSection(cliOverrides, fileConfig),
+    provider: cliOverrides.provider ?? process.env.PROVIDER ?? fileConfig.provider,
+    model: cliOverrides.model ?? process.env.MODEL ?? fileConfig.model,
+    baseURL: cliOverrides.baseURL ?? process.env.OPENAI_BASE_URL ?? fileConfig.baseURL ?? fileConfig.url,
+    maxSteps:
+      cliOverrides.maxSteps ??
+      profileOverrides.maxSteps ??
+      fileConfig.maxSteps ??
+      fileConfig.max_steps,
+    autoApprove:
+      cliOverrides.autoApprove ??
+      (process.env.AUTO_APPROVE === 'true' ? true : undefined) ??
+      fileConfig.autoApprove ??
+      fileConfig.auto_approve,
+    permissionMode: normalizePermissionMode(
+      cliOverrides.permissionMode ??
+        process.env.MINI_AGENT_PERMISSION_MODE ??
+        profileOverrides.permissionMode ??
+        fileConfig.permission_mode ??
+        fileConfig.permissionMode,
+    ),
+    qualityGates:
+      cliOverrides.qualityGates ??
+      normalizeQualityGatesConfig(fileConfig.quality_gates ?? fileConfig.qualityGates),
+    subagents: resolveSubagentsSection(cliOverrides, profileOverrides, fileConfig),
+    customProviders: normalizeCustomProviders(fileConfig.providers),
   };
 };

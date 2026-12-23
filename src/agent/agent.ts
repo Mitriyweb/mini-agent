@@ -18,7 +18,7 @@ import { createWriteTool } from '../tools/write.ts';
 import { createClaudeReviewTool, createCodexReviewTool } from '../tools/cli-review.ts';
 import { ToolRegistry } from '../tools/registry.ts';
 import { AgentResultStatus, type AgentEvent, type AgentOptions, type AgentResult } from '../types/agent.ts';
-import { PermissionMode } from '../types/permissions.ts';
+import { PermissionMode, type Permissions } from '../types/permissions.ts';
 import type { ToolEnvironment } from '../types/tools.ts';
 import { Logger, type LogLevel, type LoggingConfig, AuditLogger } from './logging.ts';
 import { UsageTracker, type CostTrackingConfig } from './usage-tracker.ts';
@@ -108,7 +108,7 @@ export const createBuiltInRegistry = (env: ToolEnvironment): ToolRegistry => {
 };
 
 export interface ToolCallContext {
-  permissions: any;
+  permissions: Permissions;
   emit: (type: AgentEvent['type'], data?: Record<string, any>) => Promise<void>;
   registry: ToolRegistry;
   logger: Logger;
@@ -164,60 +164,226 @@ export const initialMessages = (
   return messages;
 };
 
+type ReviewBaselineSnapshot = { type: BaselineType; ref?: string; timestamp: string };
+
+const resolveAgentLogger = (options: AgentOptions): Logger => {
+  if (options.logger) return options.logger;
+  if (options.logging instanceof Logger) return options.logging;
+  if (typeof options.logging === 'string') return new Logger({ level: options.logging as LogLevel });
+  return new Logger({ level: options.logging?.level });
+};
+
+const resolveUsageTracker = (options: AgentOptions): UsageTracker => {
+  if (options.usageTracker) return options.usageTracker;
+  if (options.costTracking instanceof UsageTracker) return options.costTracking;
+  if (typeof options.costTracking === 'boolean') return new UsageTracker({ enabled: options.costTracking });
+  return new UsageTracker(options.costTracking);
+};
+
+const resolveBaseInstructions = async (options: AgentOptions, workspaceRoot: string): Promise<string> => {
+  if (options.systemPromptConfig) {
+    return resolveSystemPrompt(options.systemPromptConfig, workspaceRoot);
+  }
+  if (options.instructions !== undefined) {
+    return options.instructions;
+  }
+  return resolveSystemPrompt({ enabled: true }, workspaceRoot);
+};
+
+const createChildRunner = (
+  options: AgentOptions,
+  logger: Logger,
+  serializedPermissions: Permissions,
+  subagentsConfig: NonNullable<AgentOptions['subagents']>,
+  skillsConfig: NonNullable<AgentOptions['skillsConfig']>,
+  subagentDepth: number,
+): ChildRunner => {
+  const { provider, permissions, workspace, workflows = [] } = options;
+  const childCostTracking =
+    options.costTracking instanceof UsageTracker
+      ? { enabled: options.costTracking.isEnabled() }
+      : options.costTracking;
+
+  return async ({ task: childTask, access, maxSteps: childMaxSteps, signal: childSignal }) => {
+    const childReadOnly = access === 'read-only';
+    try {
+      const childResult = await runAgent({
+        task: `Delegated ${access} subtask. Complete only this task and report your findings:\n\n${childTask}`,
+        provider,
+        permissions: childReadOnly ? permissions : serializedPermissions,
+        workspace,
+        maxSteps: childMaxSteps ?? subagentsConfig.maxSteps,
+        onEvent: undefined,
+        priorMessages: null,
+        workflows,
+        skills: options.skills,
+        logging: options.logging,
+        costTracking: childCostTracking,
+        skillsConfig,
+        systemPromptConfig: options.systemPromptConfig,
+        instructions: options.instructions,
+        logger,
+        durableRun: undefined,
+        qualityGates: { enabled: false, gates: [] },
+        review: { enabled: false },
+        signal: childSignal,
+        subagents: subagentsConfig,
+        subagentDepth: subagentDepth + 1,
+        forceReadOnlyTools: childReadOnly,
+        customProviders: options.customProviders,
+        permissionMode: options.permissionMode,
+        audit: options.audit,
+      });
+      return { status: 'completed', text: childResult.text, usageSummary: childResult.usageSummary };
+    } catch (error) {
+      if (childSignal.aborted) {
+        return { status: 'interrupted', error: errorText(error) };
+      }
+      return { status: 'failed', error: errorText(error) };
+    }
+  };
+};
+
+interface ExternalReviewStepParams {
+  options: AgentOptions;
+  logger: Logger;
+  emit: (type: AgentEvent['type'], data?: Record<string, any>) => Promise<void>;
+  registry: ToolRegistry;
+  runId: string;
+  task: string;
+  step: number;
+  messageCount: number;
+  reviewBaseline?: ReviewBaselineSnapshot;
+  durableRun?: AgentOptions['durableRun'];
+}
+
+const runExternalReviewStep = async (
+  params: ExternalReviewStepParams,
+): Promise<{
+  outcome?: AgentResult['reviewOutcome'];
+  baseline?: ReviewBaselineSnapshot;
+}> => {
+  const { options, logger, emit, registry, runId, task, step, messageCount, durableRun } = params;
+  const reviewConfig = options.review ?? { enabled: false };
+  if (!reviewConfig.enabled || !reviewConfig.authorizedProvider) {
+    return { baseline: params.reviewBaseline };
+  }
+
+  let currentBaseline = params.reviewBaseline;
+
+  const recordFailedReview = async (
+    findings: string,
+    status: ReviewResultStatus,
+    baselineSnapshot: ReviewBaselineSnapshot,
+  ) => {
+    const failedReview = {
+      verdict: ReviewVerdict.HUMAN_REVIEW_NEEDED,
+      findings,
+      executedAt: new Date().toISOString(),
+      baselineSnapshot,
+      status,
+    };
+    if (durableRun) {
+      durableRun.state.review = failedReview;
+    }
+    await emit('review-complete', {
+      verdict: failedReview.verdict,
+      findings: failedReview.findings,
+    });
+    return {
+      outcome: { verdict: failedReview.verdict, findings: failedReview.findings, status: failedReview.status },
+      baseline: currentBaseline,
+    };
+  };
+
+  try {
+    const orchestrator = new ReviewOrchestrator(options.workspace, reviewConfig);
+    const reviewProviderId = reviewConfig.authorizedProvider.trim();
+    orchestrator.validateAuthorization(options.provider.providerId, {
+      has: (id) =>
+        defaultProviderRegistry.has(id) ||
+        id.toLowerCase() === options.provider.providerId.toLowerCase(),
+    });
+
+    currentBaseline = currentBaseline ?? orchestrator.captureBaseline();
+    const reviewRequest = orchestrator.buildReviewRequest(runId, task, currentBaseline, {
+      status: ExecutionStatus.COMPLETED,
+      stepsCompleted: step,
+      toolsUsed: registry.definitions().map((t) => t.function.name),
+      messageCount,
+      updatedAt: new Date().toISOString(),
+    });
+
+    if (reviewRequest.evidenceInconclusive || reviewRequest.diffTruncated) {
+      const reason = reviewRequest.evidenceInconclusive
+        ? 'External review evidence is incomplete or unavailable; failing closed.'
+        : 'External review diff was truncated; failing closed.';
+      return await recordFailedReview(
+        reason,
+        ReviewResultStatus.INCOMPLETE_EVIDENCE,
+        currentBaseline ?? { type: BaselineType.CREATION_STATE, timestamp: new Date().toISOString() },
+      );
+    }
+
+    await emit('review-start', { runId });
+    const reviewProvider = createProvider({
+      provider: reviewProviderId,
+      retry: reviewConfig.retries,
+      customProviders: options.customProviders,
+    });
+    const reviewResponse = await executeReview(reviewProvider, reviewRequest, options.signal);
+    const reviewResult = orchestrator.resultFromResponse(reviewResponse, currentBaseline);
+    reviewResult.status = ReviewResultStatus.SUCCESS;
+
+    if (durableRun) {
+      durableRun.state.review = reviewResult;
+    }
+    await emit('review-complete', {
+      verdict: reviewResult.verdict,
+      findings: reviewResult.findings,
+    });
+
+    return {
+      outcome: { verdict: reviewResult.verdict, findings: reviewResult.findings, status: reviewResult.status },
+      baseline: currentBaseline,
+    };
+  } catch (error) {
+    logger.logError('Review execution failed', error);
+    const message = error instanceof Error ? error.message : String(error);
+    const isMalformed = error instanceof MalformedReviewResponseError;
+    return recordFailedReview(
+      `Review execution error (${isMalformed ? 'malformed response' : 'provider failure'}): ${message}`,
+      isMalformed ? ReviewResultStatus.MALFORMED_RESPONSE : ReviewResultStatus.PROVIDER_FAILURE,
+      currentBaseline ?? { type: BaselineType.CREATION_STATE, timestamp: new Date().toISOString() },
+    );
+  }
+};
+
 export const runAgent = async (options: AgentOptions): Promise<AgentResult> => {
-  const { task, provider, permissions, workspace, signal } = options;
-  const { maxSteps = 30, workflows = [], skills = [] } = options;
-  const { onEvent, priorMessages } = options;
-  const durableRun = options.durableRun;
+  const { task, provider, permissions, workspace, signal, durableRun } = options;
+  const { maxSteps = 30, workflows = [], skills = [], onEvent, priorMessages } = options;
 
   if (signal?.aborted) {
     durableRun?.interrupt();
     throw new Error('Agent execution aborted.');
   }
 
-  // Initialize Logger
-  const logger =
-    options.logger ??
-    (options.logging instanceof Logger
-      ? options.logging
-      : typeof options.logging === 'string'
-        ? new Logger({ level: options.logging as LogLevel })
-        : new Logger({ level: options.logging?.level }));
+  const logger = resolveAgentLogger(options);
+  const usageTracker = resolveUsageTracker(options);
 
-  // Initialize UsageTracker
-  const usageTracker =
-    options.usageTracker ??
-    (options.costTracking instanceof UsageTracker
-      ? options.costTracking
-      : typeof options.costTracking === 'boolean'
-        ? new UsageTracker({ enabled: options.costTracking })
-        : new UsageTracker(options.costTracking));
-
-  // Handle Skills configuration
   const skillsConfig = options.skillsConfig ?? { enabled: true };
   const filteredSkills = filterSkills(skills, skillsConfig);
-
   logger.logVerbose('Skills resolution:', {
     config: skillsConfig,
     availableSkills: skills.map((s) => s.name),
     activeSkills: filteredSkills.map((s) => s.name),
   });
 
-  // Handle System Prompt configuration
-  let baseInstructions = '';
-  if (options.systemPromptConfig) {
-    baseInstructions = await resolveSystemPrompt(options.systemPromptConfig, workspace.root);
-  } else if (options.instructions !== undefined) {
-    baseInstructions = options.instructions;
-  } else {
-    baseInstructions = await resolveSystemPrompt({ enabled: true }, workspace.root);
-  }
-
+  const baseInstructions = await resolveBaseInstructions(options, workspace.root);
   const customizationsPrompt = formatCustomizationsPrompt({ workflows, skills: filteredSkills });
   const effectiveInstructions = [baseInstructions.trim(), customizationsPrompt.trim()]
     .filter(Boolean)
     .join('\n\n');
-
   logger.logVerbose('Effective System Instructions:', effectiveInstructions);
 
   const runId = durableRun?.state.id ?? randomUUID();
@@ -225,7 +391,8 @@ export const runAgent = async (options: AgentOptions): Promise<AgentResult> => {
     enabled: options.audit?.enabled,
     filePath: options.audit?.filePath,
   });
-  let reviewBaseline: { type: BaselineType; ref?: string; timestamp: string } | undefined;
+
+  let reviewBaseline: ReviewBaselineSnapshot | undefined;
   if (options.review?.enabled && options.review.authorizedProvider) {
     reviewBaseline = new ReviewOrchestrator(workspace, options.review).captureBaseline();
   }
@@ -249,6 +416,7 @@ export const runAgent = async (options: AgentOptions): Promise<AgentResult> => {
     ? [...durableRun.state.messages]
     : initialMessages(task, effectiveInstructions, priorMessages);
   let lastQualityGateResults: QualityGateResult[] | undefined;
+
   const subagentsConfig = options.subagents;
   const subagentDepth = options.subagentDepth ?? 0;
   const readOnlyTools = options.forceReadOnlyTools === true;
@@ -267,57 +435,15 @@ export const runAgent = async (options: AgentOptions): Promise<AgentResult> => {
     (subagentDepth === 0 || (subagentsConfig.allowNested && subagentDepth < MAX_SUBAGENT_DEPTH));
 
   if (canDelegate && subagentsConfig) {
-    const serializedPermissions = serializeApprovals(permissions);
-    const runChild: ChildRunner = async ({ task: childTask, access, maxSteps: childMaxSteps, signal: childSignal }) => {
-      const childReadOnly = access === 'read-only';
-      const childCostTracking =
-        options.costTracking instanceof UsageTracker
-          ? { enabled: options.costTracking.isEnabled() }
-          : options.costTracking;
-      try {
-        const childResult = await runAgent({
-          task: `Delegated ${access} subtask. Complete only this task and report your findings:\n\n${childTask}`,
-          provider,
-          permissions: childReadOnly ? permissions : serializedPermissions,
-          workspace,
-          maxSteps: childMaxSteps ?? subagentsConfig.maxSteps,
-          onEvent: undefined,
-          priorMessages: null,
-          workflows,
-          skills: options.skills,
-          logging: options.logging,
-          costTracking: childCostTracking,
-          skillsConfig,
-          systemPromptConfig: options.systemPromptConfig,
-          instructions: options.instructions,
-          logger,
-          durableRun: undefined,
-          qualityGates: { enabled: false, gates: [] },
-          review: { enabled: false },
-          signal: childSignal,
-          subagents: subagentsConfig,
-          subagentDepth: subagentDepth + 1,
-          forceReadOnlyTools: childReadOnly,
-          customProviders: options.customProviders,
-          permissionMode: options.permissionMode,
-          audit: options.audit,
-        });
-        return { status: 'completed', text: childResult.text, usageSummary: childResult.usageSummary };
-      } catch (error) {
-        if (childSignal.aborted) {
-          return { status: 'interrupted', error: errorText(error) };
-        }
-        return { status: 'failed', error: errorText(error) };
-      }
-    };
-    registry.register(
-      createDelegateTool({
-        config: subagentsConfig,
-        runChild,
-        emit,
-        signal,
-      }),
+    const runChild = createChildRunner(
+      options,
+      logger,
+      serializeApprovals(permissions),
+      subagentsConfig,
+      skillsConfig,
+      subagentDepth,
     );
+    registry.register(createDelegateTool({ config: subagentsConfig, runChild, emit, signal }));
   }
 
   try {
@@ -327,210 +453,125 @@ export const runAgent = async (options: AgentOptions): Promise<AgentResult> => {
         durableRun?.interrupt();
         throw new Error('Agent execution aborted.');
       }
-    const model = provider.model;
-    await emit('step', { step, maxSteps, model });
-    durableRun?.update(step, messages);
 
-    const tools = registry.definitions();
+      const model = provider.model;
+      await emit('step', { step, maxSteps, model });
+      durableRun?.update(step, messages);
 
-    logger.logVerbose(`LLM Request Start [Step ${step}/${maxSteps}]`, {
-      model,
-      messageCount: messages.length,
-      toolsCount: tools.length,
-      lastMessage: messages[messages.length - 1],
-    });
+      const tools = registry.definitions();
+      logger.logVerbose(`LLM Request Start [Step ${step}/${maxSteps}]`, {
+        model,
+        messageCount: messages.length,
+        toolsCount: tools.length,
+        lastMessage: messages[messages.length - 1],
+      });
 
-    const startTime = Date.now();
-    let response: any;
-    try {
-      response = await provider.respond({ messages, tools, signal });
-    } catch (err) {
-      logger.logError(`LLM Request failed at step ${step}`, err);
-      throw err;
-    }
-    const durationMs = Date.now() - startTime;
-
-    const usageRecord = usageTracker.recordRequest(model, response?.usage, durationMs);
-
-    logger.logVerbose(`LLM Request End [Step ${step}/${maxSteps}]`, {
-      durationMs,
-      usage: usageRecord,
-      responseChoiceCount: response.choices?.length,
-    });
-
-    const message = response.choices?.[0]?.message;
-    if (!message) throw new Error('Model returned no message.');
-
-    messages.push(message);
-
-    const text = messageText(message);
-    const calls = message.tool_calls ?? [];
-    if (calls.length === 0) {
-      const finalText = text || EMPTY_REPLY;
-      await emit('assistant', { text: finalText });
-      const effectivePermissionMode = permissions.getPermissionMode?.() ?? options.permissionMode ?? PermissionMode.NORMAL;
-      const qualityGateResults = effectivePermissionMode === PermissionMode.BYPASS
-        ? skippedQualityGateResults(options.qualityGates ?? { enabled: false, gates: [] }, workspace)
-        : await executeQualityGates({
-            config: options.qualityGates ?? { enabled: false, gates: [] },
-            workspace,
-            permissions,
-          });
-      lastQualityGateResults = qualityGateResults;
-      if (qualityGateResults.length > 0) await emit('quality-gates', { results: qualityGateResults });
-      if (hasRequiredGateFailure(qualityGateResults)) {
-        messages.push({
-          role: 'user',
-          content: `Required quality gates failed. Do not report success until they pass:\n${formatQualityGateResults(qualityGateResults)}`,
-        });
-        continue;
+      const startTime = Date.now();
+      let response: any;
+      try {
+        response = await provider.respond({ messages, tools, signal });
+      } catch (err) {
+        logger.logError(`LLM Request failed at step ${step}`, err);
+        throw err;
       }
+      const durationMs = Date.now() - startTime;
+      const usageRecord = usageTracker.recordRequest(model, response?.usage, durationMs);
+      logger.logVerbose(`LLM Request End [Step ${step}/${maxSteps}]`, {
+        durationMs,
+        usage: usageRecord,
+        responseChoiceCount: response.choices?.length,
+      });
 
-      // Execute external review if enabled (before finalization)
-      const reviewConfig = options.review ?? { enabled: false };
-      let reviewOutcome: { verdict: ReviewVerdict; findings: string; status?: ReviewResultStatus } | undefined;
+      const message = response.choices?.[0]?.message;
+      if (!message) throw new Error('Model returned no message.');
+      messages.push(message);
 
-      if (reviewConfig.enabled && reviewConfig.authorizedProvider) {
-        try {
-          const orchestrator = new ReviewOrchestrator(workspace, reviewConfig);
-          const reviewProviderId = reviewConfig.authorizedProvider.trim();
-          orchestrator.validateAuthorization(provider.providerId, {
-            has: (id) => defaultProviderRegistry.has(id) || id.toLowerCase() === provider.providerId.toLowerCase(),
+      const text = messageText(message);
+      const calls = message.tool_calls ?? [];
+
+      if (calls.length === 0) {
+        const finalText = text || EMPTY_REPLY;
+        await emit('assistant', { text: finalText });
+
+        const effectivePermissionMode =
+          permissions.getPermissionMode?.() ?? options.permissionMode ?? PermissionMode.NORMAL;
+        const gatesConfig = options.qualityGates ?? { enabled: false, gates: [] };
+        const qualityGateResults =
+          effectivePermissionMode === PermissionMode.BYPASS
+            ? skippedQualityGateResults(gatesConfig, workspace)
+            : await executeQualityGates({ config: gatesConfig, workspace, permissions });
+        lastQualityGateResults = qualityGateResults;
+
+        if (qualityGateResults.length > 0) {
+          await emit('quality-gates', { results: qualityGateResults });
+        }
+        if (hasRequiredGateFailure(qualityGateResults)) {
+          messages.push({
+            role: 'user',
+            content: `Required quality gates failed. Do not report success until they pass:\n${formatQualityGateResults(qualityGateResults)}`,
           });
+          continue;
+        }
 
-          const requestBaseline = reviewBaseline ?? orchestrator.captureBaseline();
-          reviewBaseline = requestBaseline;
+        const reviewStep = await runExternalReviewStep({
+          options,
+          logger,
+          emit,
+          registry,
+          runId,
+          task,
+          step,
+          messageCount: messages.length,
+          reviewBaseline,
+          durableRun,
+        });
+        reviewBaseline = reviewStep.baseline;
+        const reviewOutcome = reviewStep.outcome;
 
-          const reviewRequest = orchestrator.buildReviewRequest(
-            runId,
-            task,
-            requestBaseline,
-            {
-              status: ExecutionStatus.COMPLETED,
-              stepsCompleted: step,
-              toolsUsed: registry.definitions().map((t) => t.function.name),
-              messageCount: messages.length,
-              updatedAt: new Date().toISOString(),
-            },
-          );
-
-          if (reviewRequest.evidenceInconclusive || reviewRequest.diffTruncated) {
-            const failedReview = {
-              verdict: ReviewVerdict.HUMAN_REVIEW_NEEDED,
-              findings: reviewRequest.evidenceInconclusive
-                ? 'External review evidence is incomplete or unavailable; failing closed.'
-                : 'External review diff was truncated; failing closed.',
-              executedAt: new Date().toISOString(),
-              baselineSnapshot: requestBaseline || { type: BaselineType.CREATION_STATE, timestamp: new Date().toISOString() },
-              status: ReviewResultStatus.INCOMPLETE_EVIDENCE,
-            };
-            if (durableRun) {
-              durableRun.state.review = failedReview;
-            }
-            reviewOutcome = { verdict: failedReview.verdict, findings: failedReview.findings, status: failedReview.status };
-            await emit('review-complete', {
-              verdict: failedReview.verdict,
-              findings: failedReview.findings,
-            });
-          } else {
-            await emit('review-start', { runId });
-
-            const reviewProvider = createProvider({
-              provider: reviewProviderId,
-              retry: reviewConfig.retries,
-              customProviders: options.customProviders,
-            });
-            const reviewResponse = await executeReview(
-              reviewProvider,
-              reviewRequest,
-              signal,
-            );
-            const reviewResult = orchestrator.resultFromResponse(reviewResponse, requestBaseline);
-            reviewResult.status = ReviewResultStatus.SUCCESS;
-
-            reviewOutcome = { verdict: reviewResult.verdict, findings: reviewResult.findings, status: reviewResult.status };
-
-            await emit('review-complete', {
-              verdict: reviewResult.verdict,
-              findings: reviewResult.findings,
-            });
-
-            if (durableRun) {
-              durableRun.state.review = reviewResult;
-            }
-          }
-        } catch (error) {
-          logger.logError('Review execution failed', error);
-          const message = error instanceof Error ? error.message : String(error);
-          const isMalformed = error instanceof MalformedReviewResponseError;
-
-          const failedReview = {
-            verdict: ReviewVerdict.HUMAN_REVIEW_NEEDED,
-            findings: `Review execution error (${isMalformed ? 'malformed response' : 'provider failure'}): ${message}`,
-            executedAt: new Date().toISOString(),
-            baselineSnapshot: reviewBaseline || { type: BaselineType.CREATION_STATE, timestamp: new Date().toISOString() },
-            status: isMalformed ? ReviewResultStatus.MALFORMED_RESPONSE : ReviewResultStatus.PROVIDER_FAILURE,
-          };
-          if (durableRun) {
-            durableRun.state.review = failedReview;
-          }
-          reviewOutcome = { verdict: failedReview.verdict, findings: failedReview.findings, status: failedReview.status };
-
-          await emit('review-complete', {
-            verdict: failedReview.verdict,
-            findings: failedReview.findings,
+        const isSuccess = !reviewOutcome || reviewOutcome.verdict === ReviewVerdict.PASS;
+        if (isSuccess) {
+          durableRun?.complete(messages, {
+            qualityGateResults,
+            usageSummary: usageTracker.getSummary(),
+            reviewResult: durableRun?.state.review,
+          });
+        } else {
+          const errorMsg = `Review verdict: ${reviewOutcome.verdict} - ${reviewOutcome.findings}`;
+          durableRun?.fail(new Error(errorMsg), messages, {
+            qualityGateResults,
+            usageSummary: usageTracker.getSummary(),
+            reviewResult: durableRun?.state.review,
           });
         }
-      }
 
-      // Determine if run should finalize as complete or incomplete based on review verdict
-      const isSuccess = !reviewOutcome || reviewOutcome.verdict === ReviewVerdict.PASS;
-
-      if (isSuccess) {
-        durableRun?.complete(messages, {
-          qualityGateResults,
+        return {
+          text: finalText,
+          messages,
           usageSummary: usageTracker.getSummary(),
-          reviewResult: durableRun?.state.review,
-        });
-      } else {
-        // Non-pass verdict: mark as failed/incomplete
-        const errorMsg = reviewOutcome
-          ? `Review verdict: ${reviewOutcome.verdict} - ${reviewOutcome.findings}`
-          : 'Review execution failed';
-        durableRun?.fail(new Error(errorMsg), messages, {
+          usageTracker,
           qualityGateResults,
-          usageSummary: usageTracker.getSummary(),
-          reviewResult: durableRun?.state.review,
-        });
+          reviewOutcome,
+        };
       }
 
-      // Return result with review outcome (caller decides completion based on verdict)
-      const result: AgentResult = {
-        text: finalText,
-        messages,
-        usageSummary: usageTracker.getSummary(),
-        usageTracker,
-        qualityGateResults,
-        reviewOutcome,
-      };
+      if (text) await emit('assistant', { text });
 
-      return result;
-    }
-    if (text) await emit('assistant', { text });
-
-    for (const call of calls) {
-      if (signal?.aborted) {
-        durableRun?.interrupt();
-        throw new Error('Agent execution aborted.');
+      for (const call of calls) {
+        if (signal?.aborted) {
+          durableRun?.interrupt();
+          throw new Error('Agent execution aborted.');
+        }
+        const persistedOutput = durableRun?.completedToolOutput(call.id);
+        const output =
+          persistedOutput === undefined
+            ? await runToolCall(call, toolContext)
+            : { role: 'tool' as const, content: persistedOutput, tool_call_id: call.id };
+        messages.push(output);
+        if (persistedOutput === undefined) {
+          durableRun?.recordToolResult(call.id, output.content as string);
+        }
+        durableRun?.update(step, messages);
       }
-      const persistedOutput = durableRun?.completedToolOutput(call.id);
-      const output = persistedOutput === undefined
-        ? await runToolCall(call, toolContext)
-        : { role: 'tool' as const, content: persistedOutput, tool_call_id: call.id };
-      messages.push(output);
-      if (persistedOutput === undefined) durableRun?.recordToolResult(call.id, output.content as string);
-      durableRun?.update(step, messages);
-    }
     }
 
     throw new Error(`Agent exceeded the maximum of ${maxSteps} steps.`);

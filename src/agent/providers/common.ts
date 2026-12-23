@@ -1,7 +1,7 @@
 import OpenAI from 'openai';
 import concolor from 'concolor';
 import type { LLMRequest, Provider, ProviderClientOptions, RetryConfig } from '../../types/llm.ts';
-import { validateRetryConfig } from '../config.ts';
+import { DEFAULT_RETRY_CONFIG, validateRetryConfig } from '../config.ts';
 import { openAIProviderFetch } from './transport.ts';
 
 const color = (concolor as any)({
@@ -70,6 +70,34 @@ const delay = (ms: number, signal?: AbortSignal): Promise<void> =>
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 
+const CONTEXT_LENGTH_PATTERNS = [
+  'context_length_exceeded',
+  'token limit',
+  'maximum context length',
+  'prompt too long',
+];
+
+const TRANSIENT_MESSAGE_PATTERNS = [
+  'rate limit',
+  'overloaded',
+  'high demand',
+  'temporarily unavailable',
+];
+
+const classifyByMessageBody = (message?: unknown, text?: unknown): LLMErrorClassification | null => {
+  const msg = typeof message === 'string' ? message : '';
+  const bodyText = typeof text === 'string' ? text : '';
+  const combined = `${msg} ${bodyText}`.toLowerCase();
+
+  if (CONTEXT_LENGTH_PATTERNS.some((pattern) => combined.includes(pattern))) {
+    return { retryable: false, reason: LLMErrorReason.ContextLengthExceeded };
+  }
+  if (TRANSIENT_MESSAGE_PATTERNS.some((pattern) => combined.includes(pattern))) {
+    return { retryable: true, reason: LLMErrorReason.ServerTransient };
+  }
+  return null;
+};
+
 /**
  * Classifies an LLM error as retryable or not, with strict status code precedence.
  * Precedence order:
@@ -80,56 +108,41 @@ const delay = (ms: number, signal?: AbortSignal): Promise<void> =>
  * 5. Default: unknown / not retryable
  */
 export const classifyLLMError = (error: unknown): LLMErrorClassification => {
-  // Check for abort signal
   if (error instanceof DOMException && error.name === 'AbortError') {
     return { retryable: false, reason: LLMErrorReason.Aborted };
   }
 
-  // Normalize error object
-  const err = error as any;
+  const err = (typeof error === 'object' && error !== null ? error : {}) as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    cause?: { code?: unknown };
+    response?: { status?: unknown; headers?: Record<string, any> };
+    headers?: Record<string, any>;
+    message?: unknown;
+    text?: unknown;
+  };
 
-  // Check explicit HTTP status codes (strict precedence)
+  // Explicit HTTP status codes take strict precedence over message text.
   const status = err.status ?? err.statusCode ?? err.response?.status;
   if (typeof status === 'number' && status in STATUS_CODE_MAP) {
     const classification = STATUS_CODE_MAP[status];
-    const retryAfterMs = (classification.retryable) 
-      ? parseRetryAfterHeader(err.response?.headers ?? err.headers) 
+    const retryAfterMs = classification.retryable
+      ? parseRetryAfterHeader(err.response?.headers ?? err.headers)
       : undefined;
     return { retryable: classification.retryable, reason: classification.reason, status, retryAfterMs };
   }
 
-  // Check network error codes (code or cause.code)
   const code = err.code ?? err.cause?.code;
   if (typeof code === 'string' && TRANSIENT_NETWORK_CODES.includes(code)) {
     return { retryable: true, reason: LLMErrorReason.NetworkError, code };
   }
 
-  // Inspect message text only if no status code was present
   if (!status) {
-    const message = typeof err.message === 'string' ? err.message : '';
-    const text = typeof err.text === 'string' ? err.text : '';
-    const body = `${message} ${text}`.toLowerCase();
-
-    if (
-      body.includes('context_length_exceeded') ||
-      body.includes('token limit') ||
-      body.includes('maximum context length') ||
-      body.includes('prompt too long')
-    ) {
-      return { retryable: false, reason: LLMErrorReason.ContextLengthExceeded };
-    }
-
-    if (
-      body.includes('rate limit') ||
-      body.includes('overloaded') ||
-      body.includes('high demand') ||
-      body.includes('temporarily unavailable')
-    ) {
-      return { retryable: true, reason: LLMErrorReason.ServerTransient };
-    }
+    const bodyClassification = classifyByMessageBody(err.message, err.text);
+    if (bodyClassification) return bodyClassification;
   }
 
-  // Default: fail-closed
   return { retryable: false, reason: LLMErrorReason.Unknown };
 };
 
@@ -191,6 +204,20 @@ const unique = (values: (string | undefined | null)[]): string[] => {
   return [...new Set(present)];
 };
 
+const calculateBackoffDelayMs = (
+  attempt: number,
+  retryConfig: RetryConfig,
+  retryAfterMs?: number,
+): number => {
+  if (retryAfterMs !== undefined) {
+    return Math.min(retryConfig.maxDelayMs, retryAfterMs);
+  }
+  return Math.min(
+    retryConfig.maxDelayMs,
+    retryConfig.initialDelayMs * Math.pow(retryConfig.backoffFactor, attempt - 1),
+  );
+};
+
 export interface CreateWithRetryOptions {
   delayFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
@@ -209,64 +236,36 @@ export const createWithRetry = async (
   options?: CreateWithRetryOptions,
 ): Promise<{ response: OpenAI.Chat.ChatCompletion; model: string }> => {
   const delayFn = options?.delayFn ?? delay;
-  let lastError: any;
+  let lastError: unknown;
 
   for (let modelIndex = 0; modelIndex < models.length; modelIndex += 1) {
     const model = models[modelIndex];
     const nextModel = models[modelIndex + 1];
     const request = { ...body, model };
-
     const maxAttempts = retryConfig.enabled ? retryConfig.maxAttempts : 1;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         const response = await client.chat.completions.create(request, { signal });
         return { response, model };
-      } catch (error: any) {
+      } catch (error) {
         lastError = error;
         const classification = classifyLLMError(error);
-
-        // Fail-fast on non-transient errors
-        if (!classification.retryable) {
-          throw error;
-        }
+        if (!classification.retryable) throw error;
 
         const status = classification.status ?? 503;
         const isLastAttempt = attempt === maxAttempts;
-        const hasNextModel = !!nextModel;
 
-        // If this is a capacity error and we have a fallback model, try the next one
-        if (hasNextModel && (isLastAttempt || status === 503)) {
-          const fromTo = `${model} → ${nextModel}`;
-          const notice = `model busy (${status}); switching ${fromTo}`;
-          log(color.warn(notice));
-          break; // Break inner loop to try next model
+        // Capacity error or exhausted primary retries switches to the next fallback model.
+        if (nextModel && (isLastAttempt || status === 503)) {
+          log(color.warn(`model busy (${status}); switching ${model} → ${nextModel}`));
+          break;
         }
 
-        // If this is the last attempt, throw
-        if (isLastAttempt) {
-          throw error;
-        }
+        if (isLastAttempt) throw error;
 
-        // Calculate backoff delay
-        let delayMs = classification.retryAfterMs;
-        if (delayMs === undefined) {
-          // Deterministic exponential backoff without jitter
-          delayMs = Math.min(
-            retryConfig.maxDelayMs,
-            retryConfig.initialDelayMs * Math.pow(retryConfig.backoffFactor, attempt - 1),
-          );
-        } else {
-          // Respect Retry-After but cap at maxDelayMs
-          delayMs = Math.min(retryConfig.maxDelayMs, delayMs);
-        }
-
-        const seconds = (delayMs / 1000).toFixed(1);
-        const attemptStr = `${attempt}/${maxAttempts - 1}`;
-        const notice = `transient error (${status}); retry ${attemptStr} in ${seconds}s`;
-        log(color.warn(notice));
-
-        // Delay with signal awareness
+        const delayMs = calculateBackoffDelayMs(attempt, retryConfig, classification.retryAfterMs);
+        log(color.warn(`transient error (${status}); retry ${attempt}/${maxAttempts - 1} in ${(delayMs / 1000).toFixed(1)}s`));
         await delayFn(delayMs, signal);
       }
     }
@@ -284,29 +283,11 @@ export const createOpenAICompatibleClient = (
 ): Provider => {
   let model = initialModel;
   const fallbacks = options.fallbacks ?? [];
-  
-  // Merge supplied retry config with defaults and validate
-  const defaultRetryConfig: RetryConfig = {
-    enabled: true,
-    maxAttempts: 3,
-    initialDelayMs: 1000,
-    backoffFactor: 2,
-    maxDelayMs: 30000,
-  };
-  const retryCandidate = { ...defaultRetryConfig, ...options.retry };
-  
-  // Validate supplied config (only validates provided fields)
+
   if (options.retry) {
     validateRetryConfig(options.retry);
   }
-  
-  const retryConfig: RetryConfig = {
-    enabled: retryCandidate.enabled,
-    maxAttempts: retryCandidate.maxAttempts,
-    initialDelayMs: retryCandidate.initialDelayMs,
-    backoffFactor: retryCandidate.backoffFactor,
-    maxDelayMs: retryCandidate.maxDelayMs,
-  };
+  const retryConfig: RetryConfig = { ...DEFAULT_RETRY_CONFIG, ...options.retry };
   
   const delayFn = options.delayFn;
   const log = options.log ?? console.log;
